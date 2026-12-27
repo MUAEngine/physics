@@ -50,21 +50,46 @@ Listed because discovering these later is more expensive than reading them now.
 | Sleeping | Resting bodies keep costing time |
 | **Warm-started, system-wide contact solving** | **Dense piles are not stable** — see below |
 
-## The known instability, stated plainly
+## Contacts are warm-started
 
-A pile several bodies deep holds for roughly a thousand steps and then one body
-is launched at several metres per second, bounces, penetrates past the floor's
-midpoint, and is ejected out the bottom.
+Each contact's accumulated normal impulse is cached by body pair and carried
+into the next frame. A contact that has been holding weight for a hundred
+frames starts the next frame already knowing roughly how much force that
+takes, instead of rediscovering it from zero and over-correcting on the way.
 
-That is a convergence limit of a sequential-impulse solver with a fixed
-iteration count, not a logic error: each contact resolves correctly in
-isolation, but a body with many simultaneous contacts receives their
-corrections in sequence and can be over-corrected. Fixing it means
-warm-starting contacts across frames and solving them as a system.
+The cache also remembers each contact's **normal**, so a reversal can be
+rejected — a persistent contact does not reverse direction in one frame, so a
+reversal is the geometry being read wrong rather than the body having come
+from the other side.
 
-There is a **failing `#[ignore]`d test** recording exactly this
-(`a_dense_pile_is_not_yet_stable`). A known limitation that is recorded is a
-different thing from one that is forgotten.
+## The remaining instability, and what the measurements say
+
+A deep pile still eventually puts one body inside the floor. Warm starting
+roughly **tripled** how long it holds — about 1,000 steps to 2,786 — but did
+not eliminate it.
+
+Three measurements narrow what is left, and they are more useful than the
+failure itself:
+
+| Change | Result |
+|--------|--------|
+| Velocity iterations 8 → 16 → 32 → 64 | Fails at **exactly** step 2786, every time |
+| Position iterations 4 → 8 → 16 → 32 | Plateaus at ~2,772 |
+| Baumgarte bias added | **Worse** — 1,825, because the bias injects energy nothing removes |
+
+A failure that is bit-identical across a 16× range of solver effort is
+**not a convergence limit**. It is geometric or bookkeeping. The next place to
+look is the sphere-inside-box path, which is where a body at that depth is
+resolved and which has no equivalent in the shallow case that works correctly.
+
+There is a **failing `#[ignore]`d test** carrying all of this
+(`a_dense_pile_is_not_yet_stable`). A known limitation that is recorded — with
+the measurements that bound it — is a different thing from one that is
+forgotten.
+
+```bash
+cargo test -- --ignored    # watch it fail, on purpose
+```
 
 ```bash
 cargo test -- --ignored    # watch it fail, on purpose

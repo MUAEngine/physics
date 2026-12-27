@@ -20,6 +20,31 @@ pub struct Contact {
     pub normal: Vec3,
     /// How far the shapes overlap, always positive.
     pub depth: f32,
+    /// Total normal impulse applied to this contact so far.
+    ///
+    /// Carried across frames by the contact cache. This is what makes a stack
+    /// converge: a contact that has been holding weight for a hundred frames
+    /// starts the next frame already knowing roughly how much force that
+    /// takes, instead of rediscovering it from zero every time.
+    pub accumulated_impulse: f32,
+}
+
+/// Identifies a contact across frames, so its impulse can be carried forward.
+///
+/// Ordered, so `(a, b)` and `(b, a)` are the same key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ContactKey(BodyId, BodyId);
+
+impl ContactKey {
+    /// The key for a pair, in canonical order.
+    #[must_use]
+    pub fn new(a: BodyId, b: BodyId) -> Self {
+        if a <= b {
+            Self(a, b)
+        } else {
+            Self(b, a)
+        }
+    }
 }
 
 /// A ray for queries.
@@ -90,8 +115,15 @@ pub fn test(a_id: BodyId, a: &Body, b_id: BodyId, b: &Body) -> Option<Contact> {
         (Shape::Aabb { half_extents }, Shape::Sphere { radius }) => {
             // Same test with the roles swapped, then the normal flipped so it
             // still points from `a` to `b`.
-            sphere_box(b_id, b.position, radius, a_id, a.position, half_extents, true)
-                .map(|c| Contact { a: a_id, b: b_id, normal: -c.normal, depth: c.depth })
+            sphere_box(b_id, b.position, radius, a_id, a.position, half_extents, true).map(|c| {
+                Contact {
+                    a: a_id,
+                    b: b_id,
+                    normal: -c.normal,
+                    depth: c.depth,
+                    accumulated_impulse: 0.0,
+                }
+            })
         }
         (Shape::Aabb { half_extents: ha }, Shape::Aabb { half_extents: hb }) => {
             box_box(a_id, a.position, ha, b_id, b.position, hb)
@@ -110,7 +142,7 @@ fn sphere_sphere(a: BodyId, pa: Vec3, ra: f32, b: BodyId, pb: Vec3, rb: f32) -> 
     // Exactly coincident centres have no meaningful direction. Pick one rather
     // than returning NaN, which would propagate into every later frame.
     let normal = if dist < 1.0e-6 { Vec3::Y } else { delta / dist };
-    Some(Contact { a, b, normal, depth: radii - dist })
+    Some(Contact { a, b, normal, depth: radii - dist, accumulated_impulse: 0.0 })
 }
 
 fn sphere_box(
@@ -132,7 +164,13 @@ fn sphere_box(
 
     if dist_sq > 1.0e-12 {
         let dist = dist_sq.sqrt();
-        return Some(Contact { a: sphere, b: boxy, normal: delta / dist, depth: radius - dist });
+        return Some(Contact {
+            a: sphere,
+            b: boxy,
+            normal: delta / dist,
+            depth: radius - dist,
+            accumulated_impulse: 0.0,
+        });
     }
 
     // The sphere's centre is inside the box. The closest exit is along the
@@ -148,7 +186,13 @@ fn sphere_box(
     } else {
         (Vec3::new(0.0, 0.0, local.z.signum()), dz)
     };
-    Some(Contact { a: sphere, b: boxy, normal: -axis, depth: overlap + radius })
+    Some(Contact {
+        a: sphere,
+        b: boxy,
+        normal: -axis,
+        depth: overlap + radius,
+        accumulated_impulse: 0.0,
+    })
 }
 
 fn box_box(a: BodyId, pa: Vec3, ha: Vec3, b: BodyId, pb: Vec3, hb: Vec3) -> Option<Contact> {
@@ -170,7 +214,7 @@ fn box_box(a: BodyId, pa: Vec3, ha: Vec3, b: BodyId, pb: Vec3, hb: Vec3) -> Opti
     } else {
         (Vec3::new(0.0, 0.0, delta.z.signum()), overlap.z)
     };
-    Some(Contact { a, b, normal, depth })
+    Some(Contact { a, b, normal, depth, accumulated_impulse: 0.0 })
 }
 
 /// Casts a ray at one body.

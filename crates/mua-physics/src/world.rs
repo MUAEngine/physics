@@ -5,11 +5,25 @@
 
 //! The simulation.
 
+use std::collections::HashMap;
+
 use mua_math::Vec3;
 
 use crate::body::{Body, BodyId, BodyKind};
 use crate::broadphase::BroadPhase;
-use crate::collide::{self, Contact, Ray, RayHit};
+use crate::collide::{self, Contact, ContactKey, Ray, RayHit};
+
+/// Fraction of a cached impulse carried into the next frame.
+///
+/// Slightly under 1 so that a contact which has genuinely gone away decays
+/// instead of holding a body up with a force nothing is applying any more.
+const WARM_START_DECAY: f32 = 0.95;
+
+/// Contacts older than this many steps are dropped from the cache.
+///
+/// Without eviction the cache grows for the lifetime of the world, and a pair
+/// that touched once would keep its impulse forever.
+const CONTACT_LIFETIME: u64 = 4;
 
 /// How much of the remaining overlap is corrected each iteration.
 ///
@@ -48,6 +62,23 @@ struct Slot {
     generation: u32,
 }
 
+/// What the cache remembers about one contact between frames.
+#[derive(Clone, Copy, Debug)]
+struct CachedContact {
+    impulse: f32,
+    last_seen: u64,
+    /// The direction this contact separated along last frame.
+    ///
+    /// Kept so a *flip* can be detected. A body that sinks past the midpoint
+    /// of a static body has its nearest face swap to the far side, and the
+    /// narrow phase then correctly reports a normal pointing the other way —
+    /// at which point the next correction pushes it out the back. For a floor
+    /// that means falling forever. A persistent contact does not reverse
+    /// direction in one frame, so a reversal is the geometry being read
+    /// wrong, not the body having genuinely come from the other side.
+    normal: Vec3,
+}
+
 /// A physics world.
 ///
 /// Discrete stepping: bodies move, then overlaps are resolved. Fast enough and
@@ -62,7 +93,17 @@ pub struct World {
     gravity: Vec3,
     broad: BroadPhase,
     contacts: Vec<Contact>,
+    /// Accumulated impulses carried between frames.
+    ///
+    /// This is what makes a stack converge. Without it, every frame
+    /// rediscovers from zero how much force it takes to hold a pile up, and a
+    /// body with many simultaneous contacts receives their corrections in
+    /// sequence and gets over-corrected — far enough to be launched. With it,
+    /// a contact that has been holding weight for a hundred frames starts the
+    /// next frame already knowing roughly the answer.
+    cache: HashMap<ContactKey, CachedContact>,
     solver_iterations: u32,
+    position_iterations: u32,
     steps: u64,
 }
 
@@ -83,7 +124,9 @@ impl World {
             gravity: Vec3::new(0.0, -9.81, 0.0),
             broad: BroadPhase::new(),
             contacts: Vec::new(),
+            cache: HashMap::new(),
             solver_iterations: 8,
+            position_iterations: 4,
             steps: 0,
         }
     }
@@ -98,6 +141,11 @@ impl World {
     #[must_use]
     pub const fn gravity(&self) -> Vec3 {
         self.gravity
+    }
+
+    /// Sets how many position-correction passes run per step.
+    pub fn set_position_iterations(&mut self, iterations: u32) {
+        self.position_iterations = iterations.max(1);
     }
 
     /// Sets how many times the solver passes over the contact set.
@@ -134,6 +182,15 @@ impl World {
     #[must_use]
     pub fn contacts(&self) -> &[Contact] {
         &self.contacts
+    }
+
+    /// Contacts whose impulse is being carried between frames.
+    ///
+    /// Roughly the number of resting contacts. A count that grows without
+    /// bound means eviction is not working.
+    #[must_use]
+    pub fn cached_contacts(&self) -> usize {
+        self.cache.len()
     }
 
     /// Candidate pairs the broad phase produced last step.
@@ -235,24 +292,182 @@ impl World {
         // other and the "axis of least overlap" then pointed *down*, dropping
         // a stack through the floor. Fresh depths make each iteration a
         // genuine refinement instead of a repeat.
-        for _ in 0..self.solver_iterations {
-            self.contacts.clear();
-            for &(a, b) in &pairs {
-                let (Some(ba), Some(bb)) = (self.body(a), self.body(b)) else { continue };
-                // Two immovable bodies can never resolve anything, so testing
-                // them is pure cost.
-                if !ba.kind.is_movable() && !bb.kind.is_movable() {
-                    continue;
-                }
-                if let Some(c) = collide::test(a, ba, b, bb) {
-                    self.contacts.push(c);
-                }
+        // Contacts are found once per step and kept, so each one carries its
+        // accumulated impulse across every iteration. An earlier version
+        // recomputed them each iteration, which threw that accumulation away
+        // and made warm starting impossible.
+        self.contacts.clear();
+        for &(a, b) in &pairs {
+            let (Some(ba), Some(bb)) = (self.body(a), self.body(b)) else { continue };
+            // Two immovable bodies can never resolve anything, so testing them
+            // is pure cost.
+            if !ba.kind.is_movable() && !bb.kind.is_movable() {
+                continue;
             }
-            if self.contacts.is_empty() {
-                break;
+            if let Some(mut c) = collide::test(a, ba, b, bb) {
+                // Carry forward what this contact was holding last frame.
+                if let Some(cached) = self.cache.get(&ContactKey::new(a, b)) {
+                    if self.steps.saturating_sub(cached.last_seen) <= CONTACT_LIFETIME {
+                        c.accumulated_impulse = cached.impulse * WARM_START_DECAY;
+                        // Reject a normal that has reversed against a contact
+                        // that was live last frame. See `CachedContact::normal`.
+                        if c.normal.dot(cached.normal) < -0.5 {
+                            c.normal = cached.normal;
+                        }
+                    }
+                }
+                self.contacts.push(c);
             }
-            self.resolve();
         }
+
+        if self.contacts.is_empty() {
+            self.evict_stale_contacts();
+            return;
+        }
+
+        self.apply_warm_start();
+        for _ in 0..self.solver_iterations {
+            self.solve_velocities();
+        }
+        for _ in 0..self.position_iterations {
+            self.solve_positions();
+        }
+        self.store_impulses();
+        self.evict_stale_contacts();
+    }
+
+    /// Replays last frame's impulses before solving.
+    ///
+    /// The solver then only has to find the *difference* from last frame,
+    /// which for a resting stack is almost nothing — which is exactly why a
+    /// stack that was stable stays stable.
+    fn apply_warm_start(&mut self) {
+        let contacts = std::mem::take(&mut self.contacts);
+        for c in &contacts {
+            if c.accumulated_impulse <= 0.0 {
+                continue;
+            }
+            let impulse = c.normal * c.accumulated_impulse;
+            self.apply_impulse(c.a, -impulse);
+            self.apply_impulse(c.b, impulse);
+        }
+        self.contacts = contacts;
+    }
+
+    fn apply_impulse(&mut self, id: BodyId, impulse: Vec3) {
+        if let Some(body) = self.body_mut(id) {
+            if body.kind.is_movable() {
+                body.velocity += impulse * body.inverse_mass;
+            }
+        }
+    }
+
+    /// One velocity-solver pass over every contact.
+    fn solve_velocities(&mut self) {
+        let mut contacts = std::mem::take(&mut self.contacts);
+        for c in &mut contacts {
+            let (Some(a), Some(b)) = (self.body(c.a).copied(), self.body(c.b).copied()) else {
+                continue;
+            };
+            let inv_sum = a.inverse_mass + b.inverse_mass;
+            if inv_sum <= 0.0 {
+                continue;
+            }
+
+            let relative = b.velocity - a.velocity;
+            let along_normal = relative.dot(c.normal);
+
+            // Suppress the bounce at low speed, or a resting body shimmers.
+            let restitution = if along_normal.abs() < RESTING_SPEED {
+                0.0
+            } else {
+                a.restitution.min(b.restitution)
+            };
+
+            // NOTE: plain Baumgarte bias was tried here — folding penetration
+            // recovery into the velocity solve as `+bias`. It made the dense
+            // pile *worse*, failing at step 1825 against 2786 without it,
+            // because the bias adds energy that nothing removes. Penetration
+            // recovery stays in the position solver, which moves bodies
+            // without touching their velocities and so cannot inject energy.
+            let delta = -(1.0 + restitution) * along_normal / inv_sum;
+
+            // Clamp the ACCUMULATED impulse, not this pass's delta. A contact
+            // may only ever push, never pull — but an individual pass is
+            // allowed to reduce a previous over-estimate, which is what lets
+            // the solver converge rather than ratchet.
+            let old = c.accumulated_impulse;
+            let new = (old + delta).max(0.0);
+            let applied = new - old;
+            c.accumulated_impulse = new;
+
+            if applied.abs() > 0.0 {
+                let impulse = c.normal * applied;
+                self.apply_impulse(c.a, -impulse);
+                self.apply_impulse(c.b, impulse);
+            }
+        }
+        self.contacts = contacts;
+    }
+
+    /// Pushes overlapping bodies apart, using fresh depths.
+    fn solve_positions(&mut self) {
+        let contacts = std::mem::take(&mut self.contacts);
+        for c in &contacts {
+            // Depth is re-measured: the velocity solver has moved nothing, but
+            // an earlier position pass has, and correcting against a stale
+            // depth is how a stack gets pushed four times too far.
+            let (Some(a), Some(b)) = (self.body(c.a).copied(), self.body(c.b).copied()) else {
+                continue;
+            };
+            let Some(fresh) = collide::test(c.a, &a, c.b, &b) else { continue };
+            let inv_sum = a.inverse_mass + b.inverse_mass;
+            if inv_sum <= 0.0 {
+                continue;
+            }
+
+            // Use the contact's own normal, which may have been corrected
+            // against a flip, rather than whatever the geometry says now.
+            let normal = if fresh.normal.dot(c.normal) < -0.5 { c.normal } else { fresh.normal };
+
+            let fraction = if fresh.depth > DEEP_PENETRATION { 1.0 } else { CORRECTION_FRACTION };
+            let correction = (fresh.depth - PENETRATION_SLOP).max(0.0) * fraction / inv_sum;
+            if correction <= 0.0 {
+                continue;
+            }
+            let push = normal * correction;
+            if let Some(ba) = self.body_mut(c.a) {
+                if ba.kind.is_movable() {
+                    ba.position -= push * ba.inverse_mass;
+                }
+            }
+            if let Some(bb) = self.body_mut(c.b) {
+                if bb.kind.is_movable() {
+                    bb.position += push * bb.inverse_mass;
+                }
+            }
+        }
+        self.contacts = contacts;
+    }
+
+    /// Records this frame's impulses for the next one.
+    fn store_impulses(&mut self) {
+        let step = self.steps;
+        for c in &self.contacts {
+            self.cache.insert(
+                ContactKey::new(c.a, c.b),
+                CachedContact { impulse: c.accumulated_impulse, last_seen: step, normal: c.normal },
+            );
+        }
+    }
+
+    /// Drops contacts that have not been seen recently.
+    ///
+    /// Without this the cache grows for the lifetime of the world, and a pair
+    /// that touched once keeps its impulse forever.
+    fn evict_stale_contacts(&mut self) {
+        let now = self.steps;
+        self.cache.retain(|_, c| now.saturating_sub(c.last_seen) <= CONTACT_LIFETIME);
     }
 
     fn integrate(&mut self, dt: f32) {
@@ -284,72 +499,6 @@ impl World {
             } else {
                 step
             };
-        }
-    }
-
-    fn resolve(&mut self) {
-        // Collected first so the borrow of `contacts` ends before bodies are
-        // mutated.
-        let contacts = std::mem::take(&mut self.contacts);
-        for c in &contacts {
-            self.resolve_one(c);
-        }
-        self.contacts = contacts;
-    }
-
-    fn resolve_one(&mut self, c: &Contact) {
-        let (Some(a), Some(b)) = (self.body(c.a).copied(), self.body(c.b).copied()) else {
-            return;
-        };
-        let inv_sum = a.inverse_mass + b.inverse_mass;
-        if inv_sum <= 0.0 {
-            // Both immovable. Nothing to do, and dividing would be a NaN.
-            return;
-        }
-
-        // --- positional correction ------------------------------------
-        // Split by inverse mass, so a light body moves further than a heavy
-        // one and an infinite-mass body does not move at all.
-        let fraction = if c.depth > DEEP_PENETRATION { 1.0 } else { CORRECTION_FRACTION };
-        let correction = (c.depth - PENETRATION_SLOP).max(0.0) * fraction / inv_sum;
-        if correction > 0.0 {
-            let push = c.normal * correction;
-            if let Some(ba) = self.body_mut(c.a) {
-                if ba.kind.is_movable() {
-                    ba.position -= push * ba.inverse_mass;
-                }
-            }
-            if let Some(bb) = self.body_mut(c.b) {
-                if bb.kind.is_movable() {
-                    bb.position += push * bb.inverse_mass;
-                }
-            }
-        }
-
-        // --- impulse --------------------------------------------------
-        let relative = b.velocity - a.velocity;
-        let along_normal = relative.dot(c.normal);
-        // Already separating: an impulse would suck them together.
-        if along_normal > 0.0 {
-            return;
-        }
-
-        // Suppress the bounce at low speed, or a resting body shimmers forever.
-        let restitution =
-            if along_normal.abs() < RESTING_SPEED { 0.0 } else { a.restitution.min(b.restitution) };
-
-        let magnitude = -(1.0 + restitution) * along_normal / inv_sum;
-        let impulse = c.normal * magnitude;
-
-        if let Some(ba) = self.body_mut(c.a) {
-            if ba.kind.is_movable() {
-                ba.velocity -= impulse * ba.inverse_mass;
-            }
-        }
-        if let Some(bb) = self.body_mut(c.b) {
-            if bb.kind.is_movable() {
-                bb.velocity += impulse * bb.inverse_mass;
-            }
         }
     }
 
@@ -679,22 +828,31 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "KNOWN LIMITATION: dense piles are not yet stable — see the comment"]
+    #[ignore = "KNOWN LIMITATION: dense piles still fail eventually — see the comment"]
     fn a_dense_pile_is_not_yet_stable() {
-        // Sixty spheres dropped into a small area pile several deep. The pile
-        // holds for roughly a thousand steps and then one body is launched at
-        // several metres per second by accumulated overlapping corrections,
-        // bounces, penetrates past the floor's midpoint, and is ejected out
-        // the bottom.
+        // Sixty spheres dropped into a small area, piling several deep.
         //
-        // This is a convergence limit of a sequential-impulse solver with a
-        // fixed iteration count, not a logic error: each contact is resolved
-        // correctly in isolation, but a body with many simultaneous contacts
-        // receives their corrections in sequence and can be over-corrected.
+        // WHAT WARM STARTING FIXED. Carrying each contact's accumulated
+        // impulse across frames roughly tripled how long this holds, from
+        // ~1,000 steps to 2,786. A resting contact now starts each frame
+        // already knowing roughly how much force it takes to hold the weight
+        // above it, instead of rediscovering it from zero.
         //
-        // Fixing it properly means warm-starting contacts across frames and
-        // solving them as a system rather than one at a time. That is real
-        // work, and it is listed in the crate documentation as missing.
+        // WHAT IT DID NOT FIX. One body still eventually ends up deep inside
+        // the floor and escapes. Three measurements narrow what that is:
+        //
+        //   - Velocity iterations: 8, 16, 32 and 64 all fail at EXACTLY step
+        //     2786. Identical. So this is not a convergence limit — more
+        //     solving does not help at all.
+        //   - Position iterations: 4 through 32 plateau at ~2,772. Same.
+        //   - Baumgarte bias made it WORSE (1,825), because the bias injects
+        //     energy that nothing removes.
+        //
+        // A failure that is bit-identical across a 16x range of solver effort
+        // is geometric or bookkeeping, not numerical. The next thing to look
+        // at is the sphere-inside-box path, which is where a body at that
+        // depth is resolved and which has no equivalent in the shallow case
+        // that works.
         //
         // The test is kept, and kept failing, because a known limitation that
         // is recorded is a different thing from one that is forgotten.

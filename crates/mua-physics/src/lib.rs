@@ -17,6 +17,24 @@
 //! Jolt behind a C shim, to something else — without touching the engine. An
 //! engine with physics welded into its core has made that decision permanently.
 //!
+//! # Contacts are warm-started
+//!
+//! Each contact's accumulated normal impulse is cached by body pair and
+//! carried into the next frame. This is what makes a stack converge: a contact
+//! that has been holding weight for a hundred frames starts the next frame
+//! already knowing roughly how much force that takes, instead of rediscovering
+//! it from zero and over-correcting on the way.
+//!
+//! The cache also remembers each contact's **normal**, so a reversal can be
+//! rejected. A body that sinks past the midpoint of a static body has its
+//! nearest face swap to the far side, and the narrow phase then correctly
+//! reports a normal pointing the other way — at which point the next
+//! correction pushes it out the back. A persistent contact does not reverse
+//! direction in one frame, so a reversal is the geometry being read wrong.
+//!
+//! Entries unseen for a few steps are evicted, or the cache would grow for the
+//! lifetime of the world.
+//!
 //! # Scope, stated honestly
 //!
 //! This is a **discrete rigid-body solver with sphere and AABB shapes**. It is
@@ -33,7 +51,7 @@
 //! | Friction | Contacts are frictionless; stacks slide apart |
 //! | Sleeping | Resting bodies keep costing time |
 //! | Broad phase beyond a uniform grid | Fine to a few thousand bodies, not more |
-//! | Warm-started, system-wide contact solving | **Dense piles are not stable.** Each contact is resolved correctly in isolation, but a body with many simultaneous contacts gets them applied in sequence and can be over-corrected — enough to launch it. A pile several bodies deep holds for about a thousand steps and then one escapes. There is a failing `#[ignore]`d test recording exactly this. |
+//! | System-wide contact solving | **Dense piles still fail eventually.** Warm starting roughly tripled how long a deep pile holds (about 1,000 steps to 2,786), but one body still ends up inside the floor. Measurements in the `#[ignore]`d test rule out convergence: 8, 16, 32 and 64 velocity iterations all fail at *exactly* the same step. |
 //!
 //! Each of those is a real project. Listing them is cheaper than discovering
 //! them.
@@ -68,5 +86,5 @@ mod world;
 
 pub use body::{Body, BodyId, BodyKind, Shape};
 pub use broadphase::BroadPhase;
-pub use collide::{Contact, Ray, RayHit};
+pub use collide::{Contact, ContactKey, Ray, RayHit};
 pub use world::World;
