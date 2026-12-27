@@ -48,7 +48,6 @@
 //! | Convex hulls and meshes | Only spheres and boxes collide today |
 //! | Continuous collision | A fast object tunnels through a thin wall |
 //! | Constraints and joints | No hinges, no ragdolls, no motors |
-//! | Sleeping | Resting bodies keep costing time |
 //! | Broad phase beyond a uniform grid | Fine to a few thousand bodies, not more |
 //! | Angular dynamics | Nothing rotates; a sphere slides rather than rolls |
 //! | Rolling and spinning friction | Sliding friction only, since nothing rotates |
@@ -61,7 +60,9 @@
 //! survived three rounds of measurement is worth more written down than
 //! deleted. The underlying cause is the missing friction above: a frictionless
 //! pile pancakes and spreads indefinitely. **Friction now exists**, and with it
-//! the same pile settles by about step 500 and does not move again.
+//! the same pile settles by about step 500 and does not move again, and
+//! **sleeping** then freezes it: islands of touching bodies that have been
+//! still for a second stop being simulated at all.
 //!
 //! Each of those is a real project. Listing them is cheaper than discovering
 //! them.

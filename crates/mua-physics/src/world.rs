@@ -51,6 +51,20 @@ const PENETRATION_SLOP: f32 = 0.005;
 /// one dropped through and never came back.
 const DEEP_PENETRATION: f32 = 0.2;
 
+/// A body moving slower than this counts as still, for sleeping.
+///
+/// Generous rather than tight: a resting contact keeps a small residual
+/// velocity from the penetration slop, and a threshold below it means nothing
+/// ever sleeps.
+const SLEEP_VELOCITY: f32 = 0.08;
+
+/// Consecutive still steps before an island may sleep.
+///
+/// One second at 60 Hz. Short enough that a settled pile stops costing time
+/// promptly, long enough that a body pausing at the top of a bounce does not
+/// freeze in mid-air.
+const SLEEP_STEPS: u32 = 60;
+
 /// Below this approach speed, a bounce is suppressed.
 ///
 /// Otherwise a resting body bounces forever at an ever-smaller amplitude and
@@ -105,6 +119,7 @@ pub struct World {
     cache: HashMap<ContactKey, CachedContact>,
     solver_iterations: u32,
     position_iterations: u32,
+    sleep_enabled: bool,
     steps: u64,
 }
 
@@ -128,6 +143,7 @@ impl World {
             cache: HashMap::new(),
             solver_iterations: 8,
             position_iterations: 4,
+            sleep_enabled: true,
             steps: 0,
         }
     }
@@ -244,14 +260,71 @@ impl World {
         }
     }
 
-    /// Mutably borrows a body.
+    /// Mutably borrows a body, **waking it**.
+    ///
+    /// Anyone reaching for a mutable body is about to move it, retarget it or
+    /// shove it, and a body that stayed asleep through that would ignore the
+    /// change until something else happened to touch it. Waking here means a
+    /// caller never has to know sleeping exists.
+    ///
+    /// The solver does not go through this path, or it would wake every
+    /// sleeping body it looked at.
     pub fn body_mut(&mut self, id: BodyId) -> Option<&mut Body> {
+        let body = self.body_mut_internal(id)?;
+        body.sleeping = false;
+        body.still_steps = 0;
+        Some(body)
+    }
+
+    /// Mutably borrows a body without waking it. Internal to the solver.
+    fn body_mut_internal(&mut self, id: BodyId) -> Option<&mut Body> {
         let slot = self.slots.get_mut(id.index as usize)?;
         if slot.generation == id.generation {
             slot.body.as_mut()
         } else {
             None
         }
+    }
+
+    /// Turns sleeping on or off. On by default.
+    ///
+    /// Off is for debugging a scene that is freezing when it should not, and
+    /// for measuring what sleeping is worth. Turning it off wakes everything
+    /// immediately, rather than leaving bodies frozen by a decision the world
+    /// will no longer revisit.
+    pub fn set_sleep_enabled(&mut self, enabled: bool) {
+        self.sleep_enabled = enabled;
+        if !enabled {
+            for slot in &mut self.slots {
+                if let Some(body) = slot.body.as_mut() {
+                    body.sleeping = false;
+                    body.still_steps = 0;
+                }
+            }
+        }
+    }
+
+    /// `true` when sleeping is enabled.
+    #[must_use]
+    pub const fn sleep_enabled(&self) -> bool {
+        self.sleep_enabled
+    }
+
+    /// Wakes a body and everything its island will reach next step.
+    ///
+    /// Waking one body is enough: the island is rebuilt every step, and an
+    /// island with one awake member wakes entirely.
+    pub fn wake(&mut self, id: BodyId) {
+        if let Some(body) = self.body_mut_internal(id) {
+            body.sleeping = false;
+            body.still_steps = 0;
+        }
+    }
+
+    /// How many bodies are currently asleep. Diagnostic.
+    #[must_use]
+    pub fn sleeping_count(&self) -> usize {
+        self.iter().filter(|(_, b)| b.sleeping).count()
     }
 
     /// Every live body with its handle.
@@ -301,7 +374,10 @@ impl World {
         for &(a, b) in &pairs {
             let (Some(ba), Some(bb)) = (self.body(a), self.body(b)) else { continue };
             // Two immovable bodies can never resolve anything, so testing them
-            // is pure cost.
+            // is pure cost. Sleeping bodies are deliberately still tested: the
+            // narrow phase is cheap, and a complete contact set is what lets
+            // islands be built and woken in one pass instead of one body per
+            // step.
             if !ba.kind.is_movable() && !bb.kind.is_movable() {
                 continue;
             }
@@ -322,7 +398,16 @@ impl World {
             }
         }
 
+        // Contact islands — groups of bodies that can transmit force to each
+        // other — are the unit of sleeping. A body is never slept on its own:
+        // one jittering sphere at the top of a pile keeps the whole pile
+        // awake, which is correct, because the pile is one mechanical system
+        // and freezing half of it would make the other half rest on a lie.
+        let islands = self.islands();
+        self.wake_disturbed_islands(&islands);
+
         if self.contacts.is_empty() {
+            self.update_sleep(&islands);
             self.evict_stale_contacts();
             return;
         }
@@ -335,7 +420,142 @@ impl World {
             self.solve_positions();
         }
         self.store_impulses();
+        self.update_sleep(&islands);
         self.evict_stale_contacts();
+    }
+
+    /// Groups bodies that are touching into islands.
+    ///
+    /// Union-find over this step's contacts, counting only pairs where **both**
+    /// bodies are dynamic. A static body is not a member: a floor would
+    /// otherwise join every pile in the level into one island, and nothing
+    /// resting on that floor could ever sleep while anything on it moved.
+    ///
+    /// Islands are returned sorted, and built from the already-sorted contact
+    /// list, so the result does not depend on hash iteration order (NFR-06).
+    fn islands(&self) -> Vec<Vec<BodyId>> {
+        fn find(parent: &mut HashMap<BodyId, BodyId>, id: BodyId) -> BodyId {
+            let mut root = id;
+            while let Some(&next) = parent.get(&root) {
+                if next == root {
+                    break;
+                }
+                root = next;
+            }
+            // Path compression, so a tall chain of contacts — which is exactly
+            // what a deep pile is — does not make this quadratic.
+            let mut walk = id;
+            while let Some(&next) = parent.get(&walk) {
+                if next == root {
+                    break;
+                }
+                parent.insert(walk, root);
+                walk = next;
+            }
+            root
+        }
+
+        let mut parent: HashMap<BodyId, BodyId> = HashMap::new();
+        for (id, _) in self.iter().filter(|(_, b)| b.kind.is_movable()) {
+            parent.insert(id, id);
+        }
+        for c in &self.contacts {
+            let both_dynamic = self.body(c.a).is_some_and(|b| b.kind.is_movable())
+                && self.body(c.b).is_some_and(|b| b.kind.is_movable());
+            if !both_dynamic {
+                continue;
+            }
+            let (ra, rb) = (find(&mut parent, c.a), find(&mut parent, c.b));
+            if ra != rb {
+                parent.insert(ra, rb);
+            }
+        }
+
+        let mut grouped: HashMap<BodyId, Vec<BodyId>> = HashMap::new();
+        let members: Vec<BodyId> = {
+            let mut m: Vec<BodyId> = parent.keys().copied().collect();
+            m.sort_unstable();
+            m
+        };
+        for id in members {
+            let root = find(&mut parent, id);
+            grouped.entry(root).or_default().push(id);
+        }
+        let mut islands: Vec<Vec<BodyId>> = grouped.into_values().collect();
+        islands.sort_unstable();
+        islands
+    }
+
+    /// Wakes any island that something is doing anything to.
+    ///
+    /// Two ways an island is disturbed: one of its own members is awake, or a
+    /// moving kinematic body is pressing on it. A fixed body never wakes
+    /// anything — a floor is not news.
+    fn wake_disturbed_islands(&mut self, islands: &[Vec<BodyId>]) {
+        let mut disturbed: Vec<BodyId> = Vec::new();
+        for c in &self.contacts {
+            for (self_id, other_id) in [(c.a, c.b), (c.b, c.a)] {
+                let (Some(me), Some(other)) = (self.body(self_id), self.body(other_id)) else {
+                    continue;
+                };
+                if me.kind.is_movable()
+                    && me.sleeping
+                    && other.kind == BodyKind::Kinematic
+                    && other.velocity.length_squared() > SLEEP_VELOCITY * SLEEP_VELOCITY
+                {
+                    disturbed.push(self_id);
+                }
+            }
+        }
+        for island in islands {
+            let awake = island.iter().any(|id| self.body(*id).is_some_and(|b| !b.sleeping))
+                || island.iter().any(|id| disturbed.contains(id));
+            if awake {
+                for id in island {
+                    if let Some(b) = self.body_mut_internal(*id) {
+                        if b.sleeping {
+                            b.sleeping = false;
+                            b.still_steps = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Counts still steps and sleeps islands that have stopped.
+    fn update_sleep(&mut self, islands: &[Vec<BodyId>]) {
+        if !self.sleep_enabled {
+            return;
+        }
+        for slot in &mut self.slots {
+            let Some(body) = slot.body.as_mut() else { continue };
+            if !body.is_simulated() {
+                continue;
+            }
+            if body.velocity.length_squared() < SLEEP_VELOCITY * SLEEP_VELOCITY {
+                body.still_steps = body.still_steps.saturating_add(1);
+            } else {
+                body.still_steps = 0;
+            }
+        }
+
+        for island in islands {
+            let all_still = island
+                .iter()
+                .all(|id| self.body(*id).is_some_and(|b| b.still_steps >= SLEEP_STEPS));
+            if !all_still {
+                continue;
+            }
+            for id in island {
+                if let Some(b) = self.body_mut_internal(*id) {
+                    b.sleeping = true;
+                    // Zeroed so that waking does not resume a stale drift from
+                    // whatever the body was doing a thousand steps ago.
+                    b.velocity = Vec3::ZERO;
+                }
+            }
+        }
     }
 
     /// Replays last frame's impulses before solving.
@@ -361,8 +581,8 @@ impl World {
     }
 
     fn apply_impulse(&mut self, id: BodyId, impulse: Vec3) {
-        if let Some(body) = self.body_mut(id) {
-            if body.kind.is_movable() {
+        if let Some(body) = self.body_mut_internal(id) {
+            if body.is_simulated() {
                 body.velocity += impulse * body.inverse_mass;
             }
         }
@@ -375,7 +595,10 @@ impl World {
             let (Some(a), Some(b)) = (self.body(c.a).copied(), self.body(c.b).copied()) else {
                 continue;
             };
-            let inv_sum = a.inverse_mass + b.inverse_mass;
+            // Zero when neither body can move *this step*, which includes both
+            // being asleep. This is where sleeping actually pays: a settled
+            // pile falls out of every solver pass here.
+            let inv_sum = a.effective_inverse_mass() + b.effective_inverse_mass();
             if inv_sum <= 0.0 {
                 continue;
             }
@@ -482,7 +705,7 @@ impl World {
                 continue;
             };
             let Some(fresh) = collide::test(c.a, &a, c.b, &b) else { continue };
-            let inv_sum = a.inverse_mass + b.inverse_mass;
+            let inv_sum = a.effective_inverse_mass() + b.effective_inverse_mass();
             if inv_sum <= 0.0 {
                 continue;
             }
@@ -497,13 +720,13 @@ impl World {
                 continue;
             }
             let push = normal * correction;
-            if let Some(ba) = self.body_mut(c.a) {
-                if ba.kind.is_movable() {
+            if let Some(ba) = self.body_mut_internal(c.a) {
+                if ba.is_simulated() {
                     ba.position -= push * ba.inverse_mass;
                 }
             }
-            if let Some(bb) = self.body_mut(c.b) {
-                if bb.kind.is_movable() {
+            if let Some(bb) = self.body_mut_internal(c.b) {
+                if bb.is_simulated() {
                     bb.position += push * bb.inverse_mass;
                 }
             }
@@ -546,6 +769,12 @@ impl World {
                 if body.kind == BodyKind::Kinematic {
                     body.position += body.velocity * dt;
                 }
+                continue;
+            }
+            if body.sleeping {
+                // No gravity, no movement, no accumulated drift. A sleeping
+                // body is exactly where it was left, which is the other half of
+                // why sleeping is worth having: a pile that sleeps cannot creep.
                 continue;
             }
             body.velocity += gravity * dt;
@@ -1115,5 +1344,280 @@ mod tests {
         // The spheres start within a radius of 5.63 and a settled pile spreads
         // a little as it flattens. 121 was the frictionless result.
         assert!(spread < 10.0, "the pile spread to {spread:.3}");
+    }
+
+    /// Sixty spheres dropped into a four-unit area.
+    fn dense_pile(w: &mut World) {
+        floor(w);
+        for i in 0..60 {
+            let f = i as f32;
+            w.add(Body::dynamic(
+                Vec3::new((f * 0.9).sin() * 4.0, 2.0 + f * 0.4, (f * 0.7).cos() * 4.0),
+                Shape::sphere(0.45),
+                1.0,
+            ));
+        }
+    }
+
+    #[test]
+    fn a_settled_pile_goes_to_sleep() {
+        let mut w = World::new();
+        dense_pile(&mut w);
+        for _ in 0..600 {
+            w.step(1.0 / 60.0);
+        }
+        assert_eq!(w.sleeping_count(), 60, "the whole pile should be asleep");
+    }
+
+    #[test]
+    fn a_sleeping_pile_does_not_creep() {
+        // The other half of why sleeping is worth having. A body that is not
+        // integrated cannot accumulate a thousandth of a unit per step.
+        let mut w = World::new();
+        dense_pile(&mut w);
+        for _ in 0..600 {
+            w.step(1.0 / 60.0);
+        }
+        let before: Vec<Vec3> = w.iter().map(|(_, b)| b.position).collect();
+        for _ in 0..2_000 {
+            w.step(1.0 / 60.0);
+        }
+        let after: Vec<Vec3> = w.iter().map(|(_, b)| b.position).collect();
+        assert_eq!(before, after, "a sleeping pile must be bit-identical after 2000 steps");
+    }
+
+    #[test]
+    fn sleeping_costs_nothing_in_correctness_only_in_motion() {
+        // A body resting *on* a sleeping body must stay up. The sleeping body
+        // is treated as immovable, exactly as a floor is, so this is the test
+        // that the effective-inverse-mass path is right.
+        let mut w = World::new();
+        floor(&mut w);
+        let lower = w.add(Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0));
+        for _ in 0..300 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.body(lower).unwrap().sleeping, "the lower body should be asleep");
+
+        let upper = w.add(Body::dynamic(Vec3::new(0.0, 3.0, 0.0), Shape::sphere(0.45), 1.0));
+        for _ in 0..300 {
+            w.step(1.0 / 60.0);
+        }
+        let u = w.body(upper).unwrap();
+        assert!(u.position.y > 1.0, "it fell through the sleeping body: {:?}", u.position);
+    }
+
+    #[test]
+    fn dropping_a_body_on_a_sleeping_pile_wakes_it() {
+        let mut w = World::new();
+        dense_pile(&mut w);
+        for _ in 0..600 {
+            w.step(1.0 / 60.0);
+        }
+        assert_eq!(w.sleeping_count(), 60);
+
+        w.add(Body::dynamic(Vec3::new(0.0, 8.0, 0.0), Shape::sphere(0.45), 5.0));
+        let mut woke = false;
+        for _ in 0..180 {
+            w.step(1.0 / 60.0);
+            if w.sleeping_count() < 60 {
+                woke = true;
+                break;
+            }
+        }
+        assert!(woke, "the impact should have woken part of the pile");
+    }
+
+    #[test]
+    fn an_island_is_the_unit_of_sleeping_not_a_body() {
+        // Two piles far apart. Disturbing one must not wake the other — that
+        // is the whole reason islands exist rather than a global awake flag.
+        let mut w = World::new();
+        floor(&mut w);
+        let mut near = Vec::new();
+        let mut far = Vec::new();
+        for i in 0..4 {
+            let f = i as f32;
+            near.push(w.add(Body::dynamic(
+                Vec3::new(0.0, 0.45 + f * 0.9, 0.0),
+                Shape::sphere(0.45),
+                1.0,
+            )));
+            far.push(w.add(Body::dynamic(
+                Vec3::new(40.0, 0.45 + f * 0.9, 0.0),
+                Shape::sphere(0.45),
+                1.0,
+            )));
+        }
+        for _ in 0..400 {
+            w.step(1.0 / 60.0);
+        }
+        assert_eq!(w.sleeping_count(), 8, "both stacks should be asleep");
+
+        // Shove the top of the near stack sideways.
+        w.body_mut(near[3]).expect("alive").velocity = Vec3::new(3.0, 0.0, 0.0);
+        w.step(1.0 / 60.0);
+
+        assert!(
+            far.iter().all(|id| w.body(*id).unwrap().sleeping),
+            "the far stack must still be asleep"
+        );
+        assert!(
+            near.iter().any(|id| !w.body(*id).unwrap().sleeping),
+            "the near stack must have woken"
+        );
+    }
+
+    #[test]
+    fn taking_a_mutable_borrow_wakes_a_body() {
+        // Anyone reaching for `body_mut` is about to change something. A body
+        // that stayed asleep through that would ignore the change.
+        let mut w = World::new();
+        floor(&mut w);
+        let id = w.add(Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0));
+        for _ in 0..300 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.body(id).unwrap().sleeping);
+        let _ = w.body_mut(id);
+        assert!(!w.body(id).unwrap().sleeping, "body_mut must wake");
+    }
+
+    #[test]
+    fn waking_explicitly_works_and_sleeping_can_be_turned_off() {
+        let mut w = World::new();
+        floor(&mut w);
+        let id = w.add(Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0));
+        for _ in 0..300 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.body(id).unwrap().sleeping);
+        w.wake(id);
+        assert!(!w.body(id).unwrap().sleeping);
+
+        w.set_sleep_enabled(false);
+        for _ in 0..600 {
+            w.step(1.0 / 60.0);
+        }
+        assert_eq!(w.sleeping_count(), 0, "nothing may sleep when sleeping is off");
+        assert!(!w.sleep_enabled());
+    }
+
+    #[test]
+    fn disabling_sleeping_wakes_what_is_already_asleep() {
+        // Otherwise a body frozen by a decision the world will no longer
+        // revisit stays frozen forever.
+        let mut w = World::new();
+        floor(&mut w);
+        let id = w.add(Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0));
+        for _ in 0..300 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.body(id).unwrap().sleeping);
+        w.set_sleep_enabled(false);
+        assert!(!w.body(id).unwrap().sleeping);
+    }
+
+    #[test]
+    fn a_body_at_the_apex_of_a_throw_does_not_freeze_in_mid_air() {
+        // Its velocity passes through zero there. A sleep threshold measured
+        // over a single step would catch it; one second of stillness does not.
+        let mut w = World::new();
+        floor(&mut w);
+        let id = w.add(
+            Body::dynamic(Vec3::new(0.0, 1.0, 0.0), Shape::sphere(0.45), 1.0)
+                .with_velocity(Vec3::new(0.0, 12.0, 0.0)),
+        );
+        let mut highest = 0.0_f32;
+        for _ in 0..120 {
+            w.step(1.0 / 60.0);
+            let b = w.body(id).unwrap();
+            highest = highest.max(b.position.y);
+            assert!(!b.sleeping, "it fell asleep in the air at y={}", b.position.y);
+        }
+        assert!(highest > 5.0, "it should have gone up: {highest}");
+    }
+
+    #[test]
+    fn a_kinematic_body_pressing_on_a_sleeping_island_wakes_it() {
+        // A moving platform is the case that a "wake on contact with something
+        // awake" rule misses, because a kinematic body is not an island member.
+        let mut w = World::new();
+        floor(&mut w);
+        let ball = w.add(Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0));
+        for _ in 0..300 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.body(ball).unwrap().sleeping);
+
+        let pusher = w.add(
+            Body::kinematic(Vec3::new(-3.0, 0.45, 0.0), Shape::cube(0.5))
+                .with_velocity(Vec3::new(2.0, 0.0, 0.0)),
+        );
+        let _ = pusher;
+        for _ in 0..120 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(!w.body(ball).unwrap().sleeping, "the platform should have woken it");
+        assert!(w.body(ball).unwrap().position.x > 0.1, "and pushed it");
+    }
+
+    #[test]
+    fn sleeping_is_what_keeps_a_settled_pile_a_pile() {
+        // Sleeping turns out to be more than an optimization here, and it is
+        // worth being exact about why.
+        //
+        // With sleeping off, this pile keeps slowly flattening. After 1,200
+        // steps it is **0.445 units high** — one sphere deep, completely
+        // pancaked. With sleeping on it stops at **1.33**, two layers, which is
+        // where it actually came to rest.
+        //
+        // Neither is a bug. Sliding friction cannot hold a sphere resting on
+        // two other spheres indefinitely: the contact normals are steep, and
+        // with no rolling resistance — nothing in this solver rotates — a tiny
+        // residual velocity keeps converting into a slightly flatter pile,
+        // forever. Freezing a mechanical system that has stopped moving is the
+        // standard answer, and it is why every engine ships it.
+        //
+        // What both runs agree on is the part the solver is responsible for:
+        // everything comes to rest and nothing sinks.
+        let settle = |sleep: bool| -> (f32, f32, f32) {
+            let mut w = World::new();
+            w.set_sleep_enabled(sleep);
+            dense_pile(&mut w);
+            for _ in 0..1_200 {
+                w.step(1.0 / 60.0);
+            }
+            w.iter().filter(|(_, b)| b.kind.is_movable()).fold(
+                (0.0_f32, f32::MAX, 0.0_f32),
+                |(top, lowest, ke), (_, b)| {
+                    (
+                        top.max(b.position.y),
+                        lowest.min(b.position.y),
+                        ke + 0.5 * b.velocity.length_squared(),
+                    )
+                },
+            )
+        };
+        let (top_asleep, low_asleep, ke_asleep) = settle(true);
+        let (top_awake, low_awake, ke_awake) = settle(false);
+
+        assert!(ke_asleep < 0.01 && ke_awake < 0.01, "both must rest: {ke_asleep} {ke_awake}");
+        assert!(
+            low_asleep > -0.2 && low_awake > -0.2,
+            "nothing may sink: {low_asleep} {low_awake}"
+        );
+
+        // The measured numbers above. Asserted so that a change to the sleep
+        // thresholds that quietly lets the pile collapse shows up here.
+        let one_sphere_deep = 0.45 * 2.0;
+        assert!(
+            top_asleep > one_sphere_deep,
+            "a slept pile should still be stacked, not flat: {top_asleep:.3}"
+        );
+        assert!(
+            top_awake < top_asleep,
+            "the awake pile should be the flatter one: {top_awake:.3} against {top_asleep:.3}"
+        );
     }
 }

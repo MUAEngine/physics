@@ -150,6 +150,20 @@ pub struct Body {
     pub restitution: f32,
     /// Velocity retained per second, in `[0, 1]`.
     pub damping: f32,
+    /// `true` when this body has been put to sleep and is not being simulated.
+    ///
+    /// Owned by the [`crate::World`], which sleeps and wakes whole contact
+    /// islands rather than individual bodies — see `World::step`. Reading it is
+    /// how you tell whether a body is costing simulation time; writing it by
+    /// hand forces the decision, and writing `false` is what
+    /// `World::body_mut` does for you.
+    pub sleeping: bool,
+    /// Consecutive steps this body has been below the sleep velocity.
+    ///
+    /// Owned by the [`crate::World`]. Exposed because a body that will not
+    /// sleep is a question people ask, and the answer is almost always this
+    /// counter being reset by something.
+    pub still_steps: u32,
     /// Coulomb friction coefficient, in `[0, 2]`.
     ///
     /// Combined between two bodies as the geometric mean, the standard
@@ -179,6 +193,8 @@ impl Body {
             restitution: 0.3,
             damping: 0.999,
             friction: 0.5,
+            sleeping: false,
+            still_steps: 0,
         }
     }
 
@@ -194,6 +210,8 @@ impl Body {
             restitution: 0.3,
             damping: 1.0,
             friction: 0.5,
+            sleeping: false,
+            still_steps: 0,
         }
     }
 
@@ -209,6 +227,8 @@ impl Body {
             restitution: 0.3,
             damping: 1.0,
             friction: 0.5,
+            sleeping: false,
+            still_steps: 0,
         }
     }
 
@@ -241,6 +261,33 @@ impl Body {
     pub fn with_velocity(mut self, velocity: Vec3) -> Self {
         self.velocity = velocity;
         self
+    }
+
+    /// `true` when forces and collisions may move this body *right now*.
+    ///
+    /// [`BodyKind::is_movable`] answers what kind of body this is; this answers
+    /// whether it is participating in the current step. A sleeping body is
+    /// immovable for as long as it sleeps, which is what makes sleeping worth
+    /// anything: the solver treats it exactly as it treats a floor.
+    #[inline]
+    #[must_use]
+    pub const fn is_simulated(&self) -> bool {
+        self.kind.is_movable() && !self.sleeping
+    }
+
+    /// Reciprocal mass as the solver should use it this step.
+    ///
+    /// Zero for fixed, kinematic *and sleeping* bodies. A sleeping body that
+    /// reported its real inverse mass would have corrections split with it and
+    /// then not move, so the other body would get half the push it needed.
+    #[inline]
+    #[must_use]
+    pub fn effective_inverse_mass(&self) -> f32 {
+        if self.is_simulated() {
+            self.inverse_mass
+        } else {
+            0.0
+        }
     }
 
     /// Mass, or `f32::INFINITY` for a body that cannot be moved.

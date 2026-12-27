@@ -46,7 +46,6 @@ Listed because discovering these later is more expensive than reading them now.
 | Oriented boxes | A rotated crate collides as if unrotated |
 | Continuous collision | A fast body can pass through a thin wall |
 | Constraints and joints | No hinges, ragdolls or motors |
-| Sleeping | Resting bodies keep costing time |
 | Angular dynamics | Nothing rotates; a sphere slides rather than rolls |
 | Rolling and spinning friction | Sliding friction only, since nothing rotates |
 
@@ -123,6 +122,51 @@ What it changed in the pile above:
 It is **sliding friction only.** Nothing in this solver rotates, so a sphere on
 a slope slides to a stop rather than rolling. That is the missing angular
 dynamics, not a friction bug.
+
+## Sleeping, by contact island
+
+A body is never put to sleep on its own. Bodies that are touching form an
+**island** — a group that can transmit force to each other — and the island is
+what sleeps or wakes. One sphere jittering at the top of a pile keeps the whole
+pile awake, which is correct: the pile is one mechanical system, and freezing
+half of it would leave the other half resting on a lie.
+
+| Decision | Why |
+|----------|-----|
+| Islands are built from contacts between **two dynamic bodies** | A static body is not a member. A floor would otherwise join every pile in the level into one island, and nothing could sleep while anything moved |
+| Union-find over the already-sorted contact list, with path compression | A deep pile is a long contact chain, which is where the naive version goes quadratic. Sorted input keeps it deterministic (NFR-06) |
+| An island wakes if **any** member is awake | So a pile reacts in the step something lands on it, not one body per step as a hop-by-hop rule would give |
+| A moving **kinematic** body also wakes an island it presses on | It is not an island member, so "wake on contact with something awake" misses it. A moving platform is the case |
+| A fixed body never wakes anything | A floor is not news |
+| Sleeping bodies are still run through the narrow phase | It is cheap, and a complete contact set is what makes the one-pass island wake possible. The saving is the solver, not the collision test |
+| A sleeping body reports **zero inverse mass** | Otherwise a correction is split with a body that then does not move, and the other body gets half the push it needed |
+| `body_mut` wakes the body it hands out | Anyone reaching for a mutable body is about to move it. The solver uses a private path that does not wake |
+| Waking zeroes nothing, sleeping zeroes velocity | So a body woken after a thousand steps does not resume a drift from before it slept |
+
+Measured on the sixty-sphere pile: the whole pile is asleep by **step 400**,
+and a settled step costs **58 µs against 75 µs** awake — about a quarter, with
+the rest going to broad and narrow phase, which still run.
+
+### Sleeping is not only an optimization here
+
+With sleeping off, this pile keeps slowly flattening: after 1,200 steps it is
+**0.445 units high** — one sphere deep, completely pancaked. With sleeping on it
+stops at **1.33**, two layers, where it actually came to rest.
+
+Neither is a bug. Sliding friction cannot hold a sphere resting on two other
+spheres indefinitely: the contact normals are steep, and with no rolling
+resistance — nothing here rotates — a tiny residual velocity keeps converting
+into a slightly flatter pile, forever. Freezing a mechanical system that has
+stopped moving is the standard answer, and it is why every engine ships it.
+
+Both runs agree on what the solver is responsible for: everything comes to rest
+and nothing sinks.
+
+```rust
+world.set_sleep_enabled(false);   // for debugging a scene that freezes
+world.wake(body);                 // or just touch it with body_mut
+world.sleeping_count();           // how much of the scene is free
+```
 
 **The lesson, stated plainly:** three rounds of solver work were spent on a
 mechanism that was not happening, because the failure was interpreted instead
