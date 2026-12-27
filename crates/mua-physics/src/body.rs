@@ -150,6 +150,16 @@ pub struct Body {
     pub restitution: f32,
     /// Velocity retained per second, in `[0, 1]`.
     pub damping: f32,
+    /// Coulomb friction coefficient, in `[0, 2]`.
+    ///
+    /// Combined between two bodies as the geometric mean, the standard
+    /// convention: a frictionless body sliding on anything stays frictionless,
+    /// which is the behaviour a caller asking for zero expects.
+    ///
+    /// **This is sliding friction only.** Nothing in this solver rotates, so a
+    /// sphere on a slope slides to a stop rather than rolling. That is the
+    /// missing angular dynamics, not a friction bug.
+    pub friction: f32,
 }
 
 impl Body {
@@ -168,6 +178,7 @@ impl Body {
             inverse_mass: if mass > 0.0 { 1.0 / mass } else { 0.0 },
             restitution: 0.3,
             damping: 0.999,
+            friction: 0.5,
         }
     }
 
@@ -182,6 +193,7 @@ impl Body {
             inverse_mass: 0.0,
             restitution: 0.3,
             damping: 1.0,
+            friction: 0.5,
         }
     }
 
@@ -196,6 +208,7 @@ impl Body {
             inverse_mass: 0.0,
             restitution: 0.3,
             damping: 1.0,
+            friction: 0.5,
         }
     }
 
@@ -210,6 +223,16 @@ impl Body {
     #[must_use]
     pub fn with_damping(mut self, damping: f32) -> Self {
         self.damping = damping.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets the friction coefficient, clamped to `[0, 2]`.
+    ///
+    /// Zero is genuinely frictionless — ice, or a test that wants nothing in
+    /// the way. One is roughly rubber on concrete.
+    #[must_use]
+    pub fn with_friction(mut self, friction: f32) -> Self {
+        self.friction = friction.clamp(0.0, 2.0);
         self
     }
 

@@ -46,9 +46,9 @@ Listed because discovering these later is more expensive than reading them now.
 | Oriented boxes | A rotated crate collides as if unrotated |
 | Continuous collision | A fast body can pass through a thin wall |
 | Constraints and joints | No hinges, ragdolls or motors |
-| Friction | Contacts are frictionless; stacks slide |
 | Sleeping | Resting bodies keep costing time |
 | Angular dynamics | Nothing rotates; a sphere slides rather than rolls |
+| Rolling and spinning friction | Sliding friction only, since nothing rotates |
 
 ## Contacts are warm-started
 
@@ -99,6 +99,30 @@ The test now asserts what the solver is actually responsible for — nothing
 sinks, and the energy goes down — and it **passes**. The whole history above is
 kept in a comment on it. A wrong diagnosis that survived three rounds of
 measurement is worth more written down than deleted.
+
+## Friction
+
+Coulomb friction, solved per contact right after its normal impulse and warm
+started across frames like the normal impulse is.
+
+| Decision | Why |
+|----------|-----|
+| Solved **after** the normal impulse, not before | The limit is `mu` times the normal impulse; using last pass's value lags a frame, visible as a body creeping on the step it lands |
+| The **accumulated** tangential impulse is clamped, not each delta | Same reason as the normal impulse: a pass must be able to undo a previous over-estimate, or a sliding body ratchets toward a stop it never reaches |
+| Stored as a **vector** in the contact plane | Two scalars would need a tangent basis stored and kept consistent across frames for warm starting to mean anything; with no angular terms the vector carries the same information |
+| Combined as the **geometric mean** | Rubber on ice is ice. An average — the obvious thing to write — would not give that |
+| **No normal impulse means no friction** | A contact that is not being pressed cannot resist sliding. Without the check, a body sticks to a wall it is merely brushing past |
+
+What it changed in the pile above:
+
+| | Frictionless | With friction |
+|---|---|---|
+| Spread after 3,000 steps | **121.2** units | **6.3** units |
+| Kinetic energy at 3,000 steps | 0.002, still decaying | **0.0000** by step 500 |
+
+It is **sliding friction only.** Nothing in this solver rotates, so a sphere on
+a slope slides to a stop rather than rolling. That is the missing angular
+dynamics, not a friction bug.
 
 **The lesson, stated plainly:** three rounds of solver work were spent on a
 mechanism that was not happening, because the failure was interpreted instead

@@ -66,6 +66,7 @@ struct Slot {
 #[derive(Clone, Copy, Debug)]
 struct CachedContact {
     impulse: f32,
+    friction: Vec3,
     last_seen: u64,
     /// The direction this contact separated along last frame.
     ///
@@ -309,6 +310,7 @@ impl World {
                 if let Some(cached) = self.cache.get(&ContactKey::new(a, b)) {
                     if self.steps.saturating_sub(cached.last_seen) <= CONTACT_LIFETIME {
                         c.accumulated_impulse = cached.impulse * WARM_START_DECAY;
+                        c.accumulated_friction = cached.friction * WARM_START_DECAY;
                         // Reject a normal that has reversed against a contact
                         // that was live last frame. See `CachedContact::normal`.
                         if c.normal.dot(cached.normal) < -0.5 {
@@ -347,7 +349,11 @@ impl World {
             if c.accumulated_impulse <= 0.0 {
                 continue;
             }
-            let impulse = c.normal * c.accumulated_impulse;
+            // The friction impulse is replayed with the normal one. Replaying
+            // only the normal part would have a resting body start each frame
+            // with the weight held but nothing opposing the slide, and the
+            // slide is exactly what friction is for.
+            let impulse = c.normal * c.accumulated_impulse + c.accumulated_friction;
             self.apply_impulse(c.a, -impulse);
             self.apply_impulse(c.b, impulse);
         }
@@ -406,8 +412,63 @@ impl World {
                 self.apply_impulse(c.a, -impulse);
                 self.apply_impulse(c.b, impulse);
             }
+
+            self.solve_friction(c, inv_sum, a.friction, b.friction);
         }
         self.contacts = contacts;
+    }
+
+    /// Coulomb friction for one contact, solved after its normal impulse.
+    ///
+    /// After, not before, because the friction limit is `mu` times the normal
+    /// impulse and using last pass's value lags a frame behind — visible as a
+    /// body creeping on the step it lands.
+    ///
+    /// The *accumulated* tangential impulse is what gets clamped, for the same
+    /// reason the normal impulse is: a pass must be able to reduce a previous
+    /// over-estimate, and clamping each delta instead would let a sliding body
+    /// ratchet its way to a stop it never reaches.
+    fn solve_friction(&mut self, c: &mut Contact, inv_sum: f32, fa: f32, fb: f32) {
+        // Geometric mean. A frictionless body sliding on anything stays
+        // frictionless, which is what a caller asking for zero expects.
+        let mu = (fa * fb).sqrt();
+        if mu <= 0.0 || c.accumulated_impulse <= 0.0 {
+            // No normal force means no friction. A contact that is not being
+            // pressed cannot resist sliding, and pretending otherwise is how a
+            // body sticks to a wall it is merely touching.
+            c.accumulated_friction = Vec3::ZERO;
+            return;
+        }
+        let (Some(a), Some(b)) = (self.body(c.a).copied(), self.body(c.b).copied()) else {
+            return;
+        };
+
+        let relative = b.velocity - a.velocity;
+        let tangential = relative - c.normal * relative.dot(c.normal);
+        let speed = tangential.length();
+
+        let old = c.accumulated_friction;
+        // The impulse that would stop the sliding outright — against the
+        // slide, hence the minus, in the same sign convention the normal
+        // impulse uses (applied as `-x` to `a` and `+x` to `b`). Coulomb's
+        // limit then decides how much of it is actually available.
+        let delta = if speed > 1.0e-6 { -tangential / inv_sum } else { Vec3::ZERO };
+        let mut new = old + delta;
+        let limit = mu * c.accumulated_impulse;
+        let magnitude = new.length();
+        if magnitude > limit {
+            // Past the limit the surfaces slip: friction stops opposing the
+            // slide fully and settles at the maximum it can supply, in the
+            // direction it was already acting.
+            new *= limit / magnitude;
+        }
+        c.accumulated_friction = new;
+
+        let applied = new - old;
+        if applied.length_squared() > 0.0 {
+            self.apply_impulse(c.a, -applied);
+            self.apply_impulse(c.b, applied);
+        }
     }
 
     /// Pushes overlapping bodies apart, using fresh depths.
@@ -456,7 +517,12 @@ impl World {
         for c in &self.contacts {
             self.cache.insert(
                 ContactKey::new(c.a, c.b),
-                CachedContact { impulse: c.accumulated_impulse, last_seen: step, normal: c.normal },
+                CachedContact {
+                    impulse: c.accumulated_impulse,
+                    friction: c.accumulated_friction,
+                    last_seen: step,
+                    normal: c.normal,
+                },
             );
         }
     }
@@ -911,5 +977,143 @@ mod tests {
         let b = w.body(id).expect("alive");
         assert!(b.position.x > 100.0, "it should have crossed the edge: {:?}", b.position);
         assert!(b.position.y < -1.0, "it should be falling: {:?}", b.position);
+    }
+
+    #[test]
+    fn friction_brings_a_sliding_body_to_rest() {
+        // The whole point. Without this a body keeps whatever lateral velocity
+        // it was given, forever, and a pile of them spreads indefinitely.
+        let mut w = World::new();
+        floor(&mut w);
+        let id = w.add(
+            Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0)
+                .with_velocity(Vec3::new(5.0, 0.0, 0.0)),
+        );
+        for _ in 0..600 {
+            w.step(1.0 / 60.0);
+        }
+        let b = w.body(id).expect("alive");
+        assert!(b.velocity.length() < 0.05, "still sliding at {:?}", b.velocity);
+        assert!(b.position.x > 0.0 && b.position.x < 40.0, "{:?}", b.position);
+    }
+
+    #[test]
+    fn a_frictionless_body_keeps_sliding() {
+        // Zero means zero. A solver that quietly applies a little friction
+        // anyway makes an ice surface impossible to write.
+        let mut w = World::new();
+        w.add(
+            Body::fixed(Vec3::new(0.0, -1.0, 0.0), Shape::aabb(Vec3::new(500.0, 1.0, 500.0)))
+                .with_friction(0.0),
+        );
+        let id = w.add(
+            Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0)
+                .with_velocity(Vec3::new(5.0, 0.0, 0.0))
+                .with_friction(0.0)
+                .with_damping(1.0),
+        );
+        for _ in 0..600 {
+            w.step(1.0 / 60.0);
+        }
+        let b = w.body(id).expect("alive");
+        assert!(b.velocity.x > 4.9, "it should still be sliding: {:?}", b.velocity);
+    }
+
+    #[test]
+    fn friction_combines_as_the_geometric_mean_so_zero_wins() {
+        // Rubber on ice is ice. The geometric mean gives that for free; `min`
+        // would too, but an average would not, and an average is the obvious
+        // thing to write.
+        let mut w = World::new();
+        w.add(
+            Body::fixed(Vec3::new(0.0, -1.0, 0.0), Shape::aabb(Vec3::new(500.0, 1.0, 500.0)))
+                .with_friction(0.0),
+        );
+        let id = w.add(
+            Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0)
+                .with_velocity(Vec3::new(5.0, 0.0, 0.0))
+                .with_friction(2.0)
+                .with_damping(1.0),
+        );
+        for _ in 0..300 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.body(id).unwrap().velocity.x > 4.9, "the frictionless floor should win");
+    }
+
+    #[test]
+    fn friction_scales_with_the_normal_force_it_is_pressed_by() {
+        // Coulomb's law. A heavier body pressing harder is held harder, so the
+        // two stop in a comparable distance rather than the heavy one sliding
+        // further.
+        let distance = |mass: f32| {
+            let mut w = World::new();
+            floor(&mut w);
+            let id = w.add(
+                Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), mass)
+                    .with_velocity(Vec3::new(5.0, 0.0, 0.0)),
+            );
+            for _ in 0..600 {
+                w.step(1.0 / 60.0);
+            }
+            w.body(id).unwrap().position.x
+        };
+        let light = distance(1.0);
+        let heavy = distance(50.0);
+        assert!(
+            (heavy - light).abs() < light.max(heavy) * 0.5,
+            "mass should barely matter: {light:.3} against {heavy:.3}"
+        );
+    }
+
+    #[test]
+    fn friction_does_not_hold_a_body_that_nothing_is_pressing() {
+        // A contact with no normal impulse cannot resist sliding. Without this
+        // check a body sticks to a wall it is merely brushing past.
+        let mut w = World::new();
+        // A wall to the side; gravity pulls the body down along its face.
+        w.add(Body::fixed(Vec3::new(1.0, 0.0, 0.0), Shape::aabb(Vec3::new(0.5, 10.0, 10.0))));
+        let id = w.add(Body::dynamic(Vec3::new(0.05, 5.0, 0.0), Shape::sphere(0.45), 1.0));
+        for _ in 0..120 {
+            w.step(1.0 / 60.0);
+        }
+        let b = w.body(id).expect("alive");
+        assert!(b.position.y < 3.0, "it stuck to the wall: {:?}", b.position);
+    }
+
+    #[test]
+    fn a_dense_pile_settles_and_stays_put() {
+        // The scene that used to be `#[ignore]`d as a known limitation, with
+        // the assertion it was always trying to make. Friction is what makes it
+        // pass: before it, the pile converted its collapse into lateral motion
+        // and spread to a radius of 121 units; now it settles by about step 500
+        // and does not move again.
+        let mut w = World::new();
+        floor(&mut w);
+        for i in 0..60 {
+            let f = i as f32;
+            w.add(Body::dynamic(
+                Vec3::new((f * 0.9).sin() * 4.0, 2.0 + f * 0.4, (f * 0.7).cos() * 4.0),
+                Shape::sphere(0.45),
+                1.0,
+            ));
+        }
+        for step in 0..3_000 {
+            w.step(1.0 / 60.0);
+            for (id, b) in w.iter().filter(|(_, b)| b.kind.is_movable()) {
+                assert!(b.position.y > -0.2, "body {id:?} sank at step {step}: {:?}", b.position);
+            }
+        }
+
+        let (kinetic, spread) = w.iter().filter(|(_, b)| b.kind.is_movable()).fold(
+            (0.0_f32, 0.0_f32),
+            |(ke, sp), (_, b)| {
+                (ke + 0.5 * b.velocity.length_squared(), sp.max(b.position.x.hypot(b.position.z)))
+            },
+        );
+        assert!(kinetic < 0.01, "the pile is still moving: {kinetic:.4}");
+        // The spheres start within a radius of 5.63 and a settled pile spreads
+        // a little as it flattens. 121 was the frictionless result.
+        assert!(spread < 10.0, "the pile spread to {spread:.3}");
     }
 }

@@ -48,10 +48,10 @@
 //! | Convex hulls and meshes | Only spheres and boxes collide today |
 //! | Continuous collision | A fast object tunnels through a thin wall |
 //! | Constraints and joints | No hinges, no ragdolls, no motors |
-//! | Friction | Contacts are frictionless; stacks slide apart |
 //! | Sleeping | Resting bodies keep costing time |
 //! | Broad phase beyond a uniform grid | Fine to a few thousand bodies, not more |
 //! | Angular dynamics | Nothing rotates; a sphere slides rather than rolls |
+//! | Rolling and spinning friction | Sliding friction only, since nothing rotates |
 //!
 //! The dense-pile instability that was listed here is **not a solver bug**, and
 //! was never one. The failing body had slid off the *edge* of the floor and was
@@ -60,7 +60,8 @@
 //! `a_dense_pile_holds_and_loses_energy`, because a wrong diagnosis that
 //! survived three rounds of measurement is worth more written down than
 //! deleted. The underlying cause is the missing friction above: a frictionless
-//! pile pancakes and spreads indefinitely.
+//! pile pancakes and spreads indefinitely. **Friction now exists**, and with it
+//! the same pile settles by about step 500 and does not move again.
 //!
 //! Each of those is a real project. Listing them is cheaper than discovering
 //! them.

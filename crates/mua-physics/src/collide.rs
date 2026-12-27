@@ -20,6 +20,13 @@ pub struct Contact {
     pub normal: Vec3,
     /// How far the shapes overlap, always positive.
     pub depth: f32,
+    /// Total tangential impulse applied to this contact so far.
+    ///
+    /// A vector in the contact plane rather than two scalars against a tangent
+    /// basis: the basis would have to be stored and kept consistent across
+    /// frames for warm starting to mean anything, and for a solver with no
+    /// angular terms the vector form carries the same information.
+    pub accumulated_friction: Vec3,
     /// Total normal impulse applied to this contact so far.
     ///
     /// Carried across frames by the contact cache. This is what makes a stack
@@ -122,6 +129,7 @@ pub fn test(a_id: BodyId, a: &Body, b_id: BodyId, b: &Body) -> Option<Contact> {
                     normal: -c.normal,
                     depth: c.depth,
                     accumulated_impulse: 0.0,
+                    accumulated_friction: Vec3::ZERO,
                 }
             })
         }
@@ -142,7 +150,14 @@ fn sphere_sphere(a: BodyId, pa: Vec3, ra: f32, b: BodyId, pb: Vec3, rb: f32) -> 
     // Exactly coincident centres have no meaningful direction. Pick one rather
     // than returning NaN, which would propagate into every later frame.
     let normal = if dist < 1.0e-6 { Vec3::Y } else { delta / dist };
-    Some(Contact { a, b, normal, depth: radii - dist, accumulated_impulse: 0.0 })
+    Some(Contact {
+        a,
+        b,
+        normal,
+        depth: radii - dist,
+        accumulated_impulse: 0.0,
+        accumulated_friction: Vec3::ZERO,
+    })
 }
 
 fn sphere_box(
@@ -170,6 +185,7 @@ fn sphere_box(
             normal: delta / dist,
             depth: radius - dist,
             accumulated_impulse: 0.0,
+            accumulated_friction: Vec3::ZERO,
         });
     }
 
@@ -192,6 +208,7 @@ fn sphere_box(
         normal: -axis,
         depth: overlap + radius,
         accumulated_impulse: 0.0,
+        accumulated_friction: Vec3::ZERO,
     })
 }
 
@@ -214,7 +231,14 @@ fn box_box(a: BodyId, pa: Vec3, ha: Vec3, b: BodyId, pb: Vec3, hb: Vec3) -> Opti
     } else {
         (Vec3::new(0.0, 0.0, delta.z.signum()), overlap.z)
     };
-    Some(Contact { a, b, normal, depth, accumulated_impulse: 0.0 })
+    Some(Contact {
+        a,
+        b,
+        normal,
+        depth,
+        accumulated_impulse: 0.0,
+        accumulated_friction: Vec3::ZERO,
+    })
 }
 
 /// Casts a ray at one body.
