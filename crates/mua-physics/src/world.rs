@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use mua_math::Vec3;
+use mua_math::{Quat, Vec3};
 
 use crate::body::{Body, BodyId, BodyKind};
 use crate::broadphase::BroadPhase;
@@ -57,6 +57,13 @@ const DEEP_PENETRATION: f32 = 0.2;
 /// velocity from the penetration slop, and a threshold below it means nothing
 /// ever sleeps.
 const SLEEP_VELOCITY: f32 = 0.08;
+
+/// A body spinning slower than this counts as still, in radians per second.
+///
+/// Roughly a degree and a half per second: slow enough that nothing visible is
+/// frozen, fast enough that the numerical residue of a settled contact does
+/// not keep a pile awake forever.
+const SLEEP_SPIN: f32 = 0.025;
 
 /// Consecutive still steps before an island may sleep.
 ///
@@ -582,7 +589,11 @@ impl World {
             if !body.is_simulated() {
                 continue;
             }
-            if body.velocity.length_squared() < SLEEP_VELOCITY * SLEEP_VELOCITY {
+            // A body spinning in place is not still, however slowly its
+            // centre is moving. Without the angular test a rolling ball sleeps
+            // mid-roll and freezes in the air on the next slope.
+            let spinning = body.angular_velocity.length_squared() > SLEEP_SPIN * SLEEP_SPIN;
+            if !spinning && body.velocity.length_squared() < SLEEP_VELOCITY * SLEEP_VELOCITY {
                 body.still_steps = body.still_steps.saturating_add(1);
             } else {
                 body.still_steps = 0;
@@ -602,6 +613,7 @@ impl World {
                     // Zeroed so that waking does not resume a stale drift from
                     // whatever the body was doing a thousand steps ago.
                     b.velocity = Vec3::ZERO;
+                    b.angular_velocity = Vec3::ZERO;
                 }
             }
         }
@@ -623,17 +635,26 @@ impl World {
             // with the weight held but nothing opposing the slide, and the
             // slide is exactly what friction is for.
             let impulse = c.normal * c.accumulated_impulse + c.accumulated_friction;
-            self.apply_impulse(c.a, -impulse);
-            self.apply_impulse(c.b, impulse);
+            let point = c.point;
+            self.apply_impulse_at(c.a, -impulse, point);
+            self.apply_impulse_at(c.b, impulse, point);
         }
         self.contacts = contacts;
     }
 
-    fn apply_impulse(&mut self, id: BodyId, impulse: Vec3) {
+    /// Applies an impulse at a point, which changes spin as well as velocity.
+    ///
+    /// `omega += I⁻¹ (r × J)`. Dropping the angular half is what made every
+    /// sphere in this engine slide instead of roll.
+    fn apply_impulse_at(&mut self, id: BodyId, impulse: Vec3, point: Vec3) {
         if let Some(body) = self.body_mut_internal(id) {
-            if body.is_simulated() {
-                body.velocity += impulse * body.inverse_mass;
+            if !body.is_simulated() {
+                return;
             }
+            body.velocity += impulse * body.inverse_mass;
+            let offset = point - body.position;
+            let torque = offset.cross(impulse);
+            body.angular_velocity += body.apply_inverse_inertia(torque);
         }
     }
 
@@ -652,7 +673,23 @@ impl World {
                 continue;
             }
 
-            let relative = b.velocity - a.velocity;
+            let ra = c.point - a.position;
+            let rb = c.point - b.position;
+            // The *effective* mass along the normal includes how much the
+            // bodies will spin rather than translate. Without the angular
+            // terms a glancing impulse at the rim of a sphere is as hard to
+            // apply as one through its centre, which is wrong in the direction
+            // that makes stacks jitter.
+            let angular = c.normal.dot(
+                a.apply_inverse_inertia(ra.cross(c.normal)).cross(ra)
+                    + b.apply_inverse_inertia(rb.cross(c.normal)).cross(rb),
+            );
+            let effective = inv_sum + angular;
+            if effective <= 0.0 {
+                continue;
+            }
+
+            let relative = b.velocity_at(rb) - a.velocity_at(ra);
             let along_normal = relative.dot(c.normal);
 
             // Suppress the bounce at low speed, or a resting body shimmers.
@@ -668,7 +705,7 @@ impl World {
             // because the bias adds energy that nothing removes. Penetration
             // recovery stays in the position solver, which moves bodies
             // without touching their velocities and so cannot inject energy.
-            let delta = -(1.0 + restitution) * along_normal / inv_sum;
+            let delta = -(1.0 + restitution) * along_normal / effective;
 
             // Clamp the ACCUMULATED impulse, not this pass's delta. A contact
             // may only ever push, never pull — but an individual pass is
@@ -681,11 +718,13 @@ impl World {
 
             if applied.abs() > 0.0 {
                 let impulse = c.normal * applied;
-                self.apply_impulse(c.a, -impulse);
-                self.apply_impulse(c.b, impulse);
+                let point = c.point;
+                self.apply_impulse_at(c.a, -impulse, point);
+                self.apply_impulse_at(c.b, impulse, point);
             }
 
             self.solve_friction(c, inv_sum, a.friction, b.friction);
+            self.solve_rolling(c, a.rolling_friction, b.rolling_friction);
         }
         self.contacts = contacts;
     }
@@ -715,16 +754,33 @@ impl World {
             return;
         };
 
-        let relative = b.velocity - a.velocity;
+        let ra = c.point - a.position;
+        let rb = c.point - b.position;
+        let relative = b.velocity_at(rb) - a.velocity_at(ra);
         let tangential = relative - c.normal * relative.dot(c.normal);
         let speed = tangential.length();
+
+        // The same effective-mass correction as the normal impulse, along the
+        // slide direction. This is the term that converts a sliding ball into
+        // a rolling one: friction at the contact point spins it up, and the
+        // spin is what carries it forward once sliding stops.
+        let effective = if speed > 1.0e-6 {
+            let direction = tangential / speed;
+            let angular = direction.dot(
+                a.apply_inverse_inertia(ra.cross(direction)).cross(ra)
+                    + b.apply_inverse_inertia(rb.cross(direction)).cross(rb),
+            );
+            (inv_sum + angular).max(1.0e-6)
+        } else {
+            inv_sum
+        };
 
         let old = c.accumulated_friction;
         // The impulse that would stop the sliding outright — against the
         // slide, hence the minus, in the same sign convention the normal
         // impulse uses (applied as `-x` to `a` and `+x` to `b`). Coulomb's
         // limit then decides how much of it is actually available.
-        let delta = if speed > 1.0e-6 { -tangential / inv_sum } else { Vec3::ZERO };
+        let delta = if speed > 1.0e-6 { -tangential / effective } else { Vec3::ZERO };
         let mut new = old + delta;
         let limit = mu * c.accumulated_impulse;
         let magnitude = new.length();
@@ -738,8 +794,55 @@ impl World {
 
         let applied = new - old;
         if applied.length_squared() > 0.0 {
-            self.apply_impulse(c.a, -applied);
-            self.apply_impulse(c.b, applied);
+            let point = c.point;
+            self.apply_impulse_at(c.a, -applied, point);
+            self.apply_impulse_at(c.b, applied, point);
+        }
+    }
+
+    /// Rolling resistance for one contact.
+    ///
+    /// Applied as a torque against the relative spin, limited by the normal
+    /// impulse the way sliding friction is. Without it a ball on a flat floor
+    /// rolls until something stops it — which is very nearly true of a ball
+    /// bearing on glass, and looks wrong for everything else.
+    ///
+    /// Not a full rolling-resistance model: that depends on how far the contact
+    /// patch is displaced by deformation, and nothing here deforms.
+    fn solve_rolling(&mut self, c: &Contact, ra_coefficient: f32, rb_coefficient: f32) {
+        let mu = (ra_coefficient * rb_coefficient).sqrt();
+        if mu <= 0.0 || c.accumulated_impulse <= 0.0 {
+            return;
+        }
+        let (Some(a), Some(b)) = (self.body(c.a).copied(), self.body(c.b).copied()) else {
+            return;
+        };
+        let relative_spin = b.angular_velocity - a.angular_velocity;
+        let magnitude = relative_spin.length();
+        if magnitude < 1.0e-6 {
+            return;
+        }
+        let axis = relative_spin / magnitude;
+
+        // How much angular impulse the two bodies would need to stop spinning
+        // relative to each other about this axis.
+        let resistance = axis.dot(a.apply_inverse_inertia(axis) + b.apply_inverse_inertia(axis));
+        if resistance <= 1.0e-9 {
+            return;
+        }
+        let stop = magnitude / resistance;
+        let limit = mu * c.accumulated_impulse;
+        let applied = axis * -stop.min(limit);
+
+        if let Some(body) = self.body_mut_internal(c.a) {
+            if body.is_simulated() {
+                body.angular_velocity -= body.apply_inverse_inertia(applied);
+            }
+        }
+        if let Some(body) = self.body_mut_internal(c.b) {
+            if body.is_simulated() {
+                body.angular_velocity += body.apply_inverse_inertia(applied);
+            }
         }
     }
 
@@ -828,6 +931,27 @@ impl World {
             }
             body.velocity += gravity * dt;
             body.velocity *= body.damping;
+            body.angular_velocity *= body.angular_damping;
+
+            // q' = q + 0.5 * omega ⊗ q * dt, renormalized. First-order and
+            // therefore wrong by O(dt²) for a fast spin, which is the standard
+            // trade: an exact exponential map costs a trig call per body per
+            // step and buys accuracy nothing here can see.
+            let spin = Quat::new(
+                body.angular_velocity.x,
+                body.angular_velocity.y,
+                body.angular_velocity.z,
+                0.0,
+            );
+            let derivative = spin.mul_quat(body.orientation);
+            let scaled = 0.5 * dt;
+            body.orientation = Quat::new(
+                body.orientation.x + derivative.x * scaled,
+                body.orientation.y + derivative.y * scaled,
+                body.orientation.z + derivative.z * scaled,
+                body.orientation.w + derivative.w * scaled,
+            )
+            .normalize();
 
             // Never move further than the body's own size in one step.
             // Discrete collision cannot see anything it jumps over, so without
@@ -1761,5 +1885,308 @@ mod tests {
             "it should have fallen: {:?}",
             w.body(upper).unwrap().position
         );
+    }
+    #[test]
+    fn friction_spins_a_sliding_sphere_up_until_it_rolls() {
+        // The headline of angular dynamics. A sphere pushed along the floor
+        // used to slide to a stop; now friction at the contact point — which is
+        // below its centre — spins it, and the spin carries it on.
+        //
+        // Rolling without slipping means v = omega x r. For a sphere moving
+        // along +X resting on a floor below it, the contact offset is -Y, so
+        // the spin is about -Z.
+        let mut w = World::new();
+        floor(&mut w);
+        let id = w.add(
+            Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0)
+                .with_rolling_friction(0.0)
+                .with_damping(1.0),
+        );
+        w.body_mut(id).expect("alive").velocity = Vec3::new(4.0, 0.0, 0.0);
+
+        for _ in 0..240 {
+            w.step(1.0 / 60.0);
+        }
+        let b = w.body(id).expect("alive");
+        assert!(b.angular_velocity.z < -1.0, "it should be spinning: {:?}", b.angular_velocity);
+
+        // Rolling condition: the surface speed matches the centre speed.
+        let surface = -b.angular_velocity.z * 0.45;
+        assert!(
+            (surface - b.velocity.x).abs() < 0.4,
+            "not rolling: centre {:.3}, surface {:.3}",
+            b.velocity.x,
+            surface
+        );
+        // And it kept most of its speed, rather than being stopped by friction.
+        assert!(b.velocity.x > 2.0, "a rolling ball should not have stopped: {:?}", b.velocity);
+    }
+
+    #[test]
+    fn a_spinning_sphere_set_down_on_the_floor_drives_itself_forward() {
+        // The reverse of the above, and the test that the coupling runs both
+        // ways: spin alone, with no initial velocity, must turn into motion.
+        let mut w = World::new();
+        floor(&mut w);
+        let id = w.add(
+            Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0)
+                .with_angular_velocity(Vec3::new(0.0, 0.0, -8.0))
+                .with_rolling_friction(0.0)
+                .with_damping(1.0)
+                .with_angular_damping(1.0),
+        );
+        for _ in 0..120 {
+            w.step(1.0 / 60.0);
+        }
+        let b = w.body(id).expect("alive");
+        assert!(b.velocity.x > 0.5, "backspin should have driven it along +X: {:?}", b.velocity);
+    }
+
+    #[test]
+    fn rolling_resistance_eventually_stops_a_rolling_ball() {
+        // Without it a ball rolls until something stops it, which is very
+        // nearly true of a ball bearing on glass and looks wrong for anything
+        // else.
+        let mut w = World::new();
+        w.add(Body::fixed(Vec3::new(0.0, -1.0, 0.0), Shape::aabb(Vec3::new(500.0, 1.0, 500.0))));
+        let id = w.add(
+            Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0)
+                .with_velocity(Vec3::new(4.0, 0.0, 0.0))
+                .with_rolling_friction(0.2),
+        );
+        for _ in 0..1_200 {
+            w.step(1.0 / 60.0);
+        }
+        let b = w.body(id).expect("alive");
+        assert!(
+            b.velocity.length() < 0.2 && b.angular_velocity.length() < 1.0,
+            "it should have come to rest: v={:?} w={:?}",
+            b.velocity,
+            b.angular_velocity
+        );
+    }
+
+    #[test]
+    fn a_frictionless_sphere_slides_without_spinning() {
+        // No friction means no torque at the contact, so nothing starts it
+        // spinning. If this test ever shows spin, the angular path is inventing
+        // energy.
+        let mut w = World::new();
+        w.add(
+            Body::fixed(Vec3::new(0.0, -1.0, 0.0), Shape::aabb(Vec3::new(500.0, 1.0, 500.0)))
+                .with_friction(0.0),
+        );
+        let id = w.add(
+            Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0)
+                .with_velocity(Vec3::new(4.0, 0.0, 0.0))
+                .with_friction(0.0)
+                .with_damping(1.0),
+        );
+        for _ in 0..240 {
+            w.step(1.0 / 60.0);
+        }
+        let b = w.body(id).expect("alive");
+        assert!(b.angular_velocity.length() < 0.05, "it should not spin: {:?}", b.angular_velocity);
+        assert!(b.velocity.x > 3.9, "and it should still be sliding: {:?}", b.velocity);
+    }
+
+    #[test]
+    fn orientation_follows_angular_velocity() {
+        // Half a turn about Y in one second at pi radians per second.
+        let mut w = World::new();
+        let id = w.add(
+            Body::dynamic(Vec3::new(0.0, 100.0, 0.0), Shape::cube(0.5), 1.0)
+                .with_angular_velocity(Vec3::new(0.0, std::f32::consts::PI, 0.0))
+                .with_angular_damping(1.0),
+        );
+        for _ in 0..60 {
+            w.step(1.0 / 60.0);
+        }
+        let b = w.body(id).expect("alive");
+        // +X should now point along -X.
+        let rotated = b.orientation.mul_vec3(Vec3::X);
+        assert!(
+            (rotated.x + 1.0).abs() < 0.05 && rotated.z.abs() < 0.05,
+            "half a turn about Y should take +X to -X: {rotated:?}"
+        );
+        // And the quaternion stays normalized, or everything downstream drifts.
+        assert!((b.orientation.length() - 1.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn a_body_with_nothing_touching_it_keeps_its_spin() {
+        // No contacts, no damping: angular momentum is conserved because
+        // nothing is there to take it.
+        let mut w = World::new();
+        let id = w.add(
+            Body::dynamic(Vec3::new(0.0, 100.0, 0.0), Shape::sphere(0.5), 1.0)
+                .with_angular_velocity(Vec3::new(1.0, 2.0, -3.0))
+                .with_angular_damping(1.0),
+        );
+        for _ in 0..600 {
+            w.step(1.0 / 60.0);
+        }
+        let b = w.body(id).expect("alive");
+        assert!(
+            (b.angular_velocity - Vec3::new(1.0, 2.0, -3.0)).length() < 1.0e-3,
+            "spin changed with nothing to change it: {:?}",
+            b.angular_velocity
+        );
+    }
+
+    #[test]
+    fn angular_damping_bleeds_spin_away() {
+        let mut w = World::new();
+        let id = w.add(
+            Body::dynamic(Vec3::new(0.0, 100.0, 0.0), Shape::sphere(0.5), 1.0)
+                .with_angular_velocity(Vec3::new(0.0, 10.0, 0.0))
+                .with_angular_damping(0.9),
+        );
+        for _ in 0..120 {
+            w.step(1.0 / 60.0);
+        }
+        let spin = w.body(id).expect("alive").angular_velocity.length();
+        assert!(spin < 1.0, "damping should have taken most of it: {spin}");
+    }
+
+    #[test]
+    fn inertia_matches_the_shape() {
+        // A solid sphere is 2/5 m r^2 about every axis; a box differs per axis,
+        // and the long axis is the easy one to spin about.
+        let sphere = Body::dynamic(Vec3::ZERO, Shape::sphere(2.0), 3.0);
+        let expected = 1.0 / (0.4 * 3.0 * 4.0);
+        let inverse = sphere.inverse_inertia_local();
+        assert!((inverse.x - expected).abs() < 1.0e-5, "{inverse:?} against {expected}");
+        assert!((inverse.x - inverse.y).abs() < 1.0e-6, "a sphere is isotropic");
+
+        let slab = Body::dynamic(Vec3::ZERO, Shape::aabb(Vec3::new(4.0, 0.5, 0.5)), 1.0);
+        let inverse = slab.inverse_inertia_local();
+        assert!(inverse.x > inverse.y, "the long axis should be the easiest to spin about");
+
+        // And nothing immovable rotates.
+        assert_eq!(Body::fixed(Vec3::ZERO, Shape::cube(1.0)).inverse_inertia_local(), Vec3::ZERO);
+        assert_eq!(
+            Body::kinematic(Vec3::ZERO, Shape::cube(1.0)).inverse_inertia_local(),
+            Vec3::ZERO
+        );
+    }
+
+    #[test]
+    fn the_inertia_tensor_rotates_with_the_body() {
+        // R I⁻¹ Rᵀ. For a slab, spinning about its long axis is easy; turn the
+        // body a quarter turn and that ease must follow it.
+        let slab = Body::dynamic(Vec3::ZERO, Shape::aabb(Vec3::new(4.0, 0.5, 0.5)), 1.0);
+        let easy_unrotated = slab.apply_inverse_inertia(Vec3::X).length();
+
+        let turned =
+            slab.with_orientation(Quat::from_axis_angle(Vec3::Z, std::f32::consts::FRAC_PI_2));
+        let easy_rotated = turned.apply_inverse_inertia(Vec3::Y).length();
+        assert!(
+            (easy_unrotated - easy_rotated).abs() < 1.0e-3,
+            "the long axis moved to +Y, so spinning about +Y should now be as easy: \
+             {easy_unrotated} against {easy_rotated}"
+        );
+    }
+
+    #[test]
+    fn a_sphere_s_inertia_does_not_depend_on_its_orientation() {
+        // Which is exactly why rolling is exact here and a tumbling crate is
+        // not: a sphere's collision shape and its inertia are both unchanged by
+        // rotation.
+        let plain = Body::dynamic(Vec3::ZERO, Shape::sphere(0.7), 2.0);
+        let turned = plain
+            .with_orientation(Quat::from_axis_angle(Vec3::new(1.0, 2.0, 3.0).normalize(), 1.1));
+        let a = plain.apply_inverse_inertia(Vec3::new(0.3, -0.7, 0.2));
+        let b = turned.apply_inverse_inertia(Vec3::new(0.3, -0.7, 0.2));
+        assert!((a - b).length() < 1.0e-5, "{a:?} against {b:?}");
+    }
+
+    #[test]
+    fn a_spinning_body_does_not_fall_asleep() {
+        // Its centre is still. Without the angular test it would freeze
+        // mid-roll, and then hang in the air on the next slope.
+        let mut w = World::new();
+        floor(&mut w);
+        let id = w.add(
+            Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0)
+                .with_angular_velocity(Vec3::new(0.0, 6.0, 0.0))
+                .with_angular_damping(1.0)
+                .with_rolling_friction(0.0),
+        );
+        for _ in 0..300 {
+            w.step(1.0 / 60.0);
+        }
+        let b = w.body(id).expect("alive");
+        assert!(!b.sleeping, "it is still spinning at {:?}", b.angular_velocity);
+        assert!(b.angular_velocity.length() > 1.0);
+    }
+
+    #[test]
+    fn sleeping_stops_a_body_spinning() {
+        // And when it does sleep, the spin is zeroed with the velocity, so
+        // waking a thousand steps later does not resume a stale rotation.
+        let mut w = World::new();
+        floor(&mut w);
+        let id = w.add(Body::dynamic(Vec3::new(0.0, 2.0, 0.0), Shape::sphere(0.45), 1.0));
+        for _ in 0..600 {
+            w.step(1.0 / 60.0);
+        }
+        let b = w.body(id).expect("alive");
+        assert!(b.sleeping);
+        assert_eq!(b.angular_velocity, Vec3::ZERO);
+    }
+
+    #[test]
+    fn the_angular_solver_does_not_add_energy_to_a_resting_pile() {
+        // The failure mode of a badly coupled angular term: contacts feed spin,
+        // spin feeds contacts, and a settled pile slowly boils. The pile tests
+        // above would still pass while this one would not.
+        let mut w = World::new();
+        dense_pile(&mut w);
+        let mut peak_spin = 0.0_f32;
+        for _ in 0..1_200 {
+            w.step(1.0 / 60.0);
+            for (_, b) in w.iter().filter(|(_, b)| b.kind.is_movable()) {
+                peak_spin = peak_spin.max(b.angular_velocity.length());
+            }
+        }
+        let final_spin = w
+            .iter()
+            .filter(|(_, b)| b.kind.is_movable())
+            .fold(0.0_f32, |m, (_, b)| m.max(b.angular_velocity.length()));
+        assert!(peak_spin > 0.1, "the spheres should have spun at all while settling");
+        assert!(final_spin < 0.05, "the pile is still spinning: {final_spin}");
+    }
+
+    #[test]
+    fn rotation_is_deterministic() {
+        // NFR-06 applies to the angular path too, and the inertia tensor is the
+        // easiest place to introduce an ordering dependence.
+        let run = || {
+            let mut w = World::new();
+            floor(&mut w);
+            for i in 0..12 {
+                let f = i as f32;
+                w.add(
+                    Body::dynamic(
+                        Vec3::new((f * 0.7).sin() * 2.0, 1.0 + f * 0.6, (f * 1.1).cos() * 2.0),
+                        Shape::sphere(0.4),
+                        1.0,
+                    )
+                    .with_angular_velocity(Vec3::new(f * 0.1, 1.0, -f * 0.2)),
+                );
+            }
+            for _ in 0..600 {
+                w.step(1.0 / 60.0);
+            }
+            w.iter().map(|(_, b)| (b.position, b.angular_velocity)).collect::<Vec<_>>()
+        };
+        let a = run();
+        let b = run();
+        assert_eq!(a.len(), b.len());
+        for (i, ((pa, wa), (pb, wb))) in a.iter().zip(b.iter()).enumerate() {
+            assert!(pa.approx_eq(*pb), "body {i} position diverged");
+            assert!(wa.approx_eq(*wb), "body {i} spin diverged");
+        }
     }
 }

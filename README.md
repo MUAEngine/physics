@@ -46,8 +46,8 @@ Listed because discovering these later is more expensive than reading them now.
 | Oriented boxes | A rotated crate collides as if unrotated |
 | Continuous collision | A fast body can pass through a thin wall |
 | Constraints and joints | No hinges, ragdolls or motors |
-| Angular dynamics | Nothing rotates; a sphere slides rather than rolls |
-| Rolling and spinning friction | Sliding friction only, since nothing rotates |
+| Oriented box collision | A rotating box still *collides* as its axis-aligned extent |
+| Box-box contact manifolds | One point per pair, so a stack of crates rocks where spheres do not |
 
 ## Contacts are warm-started
 
@@ -139,6 +139,41 @@ effort on the bodies that are genuinely spread out.
 
 The same pile now produces **fewer than 400** candidate pairs, 60 of which are
 the unavoidable floor pairs.
+
+## Spheres roll
+
+Contacts carry a **point**, not just a normal and a depth. An impulse applied
+there produces a torque — `omega += I⁻¹ (r × J)` — and that offset is the whole
+difference between a sphere that slides and one that rolls.
+
+| Decision | Why |
+|----------|-----|
+| The **effective mass** along a contact includes the angular terms | Without them a glancing impulse at the rim is as hard to apply as one through the centre, which is wrong in the direction that makes stacks jitter |
+| Friction is solved at the contact point too | That is the coupling: friction below the centre spins a sliding ball up until `v = omega × r`, and then the spin carries it |
+| The inertia tensor rotates with the body | `R I⁻¹ Rᵀ`, computed by rotating the vector into body space and back rather than forming the matrix |
+| A **sphere's** inertia does not depend on its orientation | Which is exactly why rolling here is exact, and a tumbling crate is not |
+| Orientation integrates first-order and renormalizes | `q += ½ ω ⊗ q dt`. Wrong by `O(dt²)` for a fast spin; an exact exponential map costs a trig call per body per step and buys accuracy nothing here can see |
+| **Rolling resistance**, limited by the normal impulse | Without it a ball rolls until something stops it — nearly true of a ball bearing on glass, wrong for everything else |
+| Sleeping tests spin as well as speed | A body spinning in place is not still. Without it a rolling ball freezes mid-roll |
+
+The limitation that follows honestly from `Shape::Aabb`: **a rotating box still
+collides as its unrotated extent.** Orientation drives its inertia and is what a
+renderer should draw, but its contacts come from the axis-aligned box. Combined
+with one contact point per pair — a real box-box contact is a manifold of up to
+four, and a single point cannot resist a tipping moment — a stack of crates
+rocks where a stack of spheres does not. Both are listed above rather than
+smoothed over.
+
+### The afternoon the damping documentation cost
+
+`damping` was documented as "velocity retained **per second**" and applied **per
+step**. Harmless for the linear default of 0.999, and not harmless at all for
+the angular default: 0.98 looked gentle, and `0.98^60` a second braked a rolling
+ball to a stop in four seconds. The rolling test failed, and it looked like the
+angular solver was eating energy.
+
+It was a comment. The field is per step, the documentation now says so, and the
+angular default matches the linear one.
 
 ## Sleeping, by contact island
 

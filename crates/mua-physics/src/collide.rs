@@ -20,6 +20,12 @@ pub struct Contact {
     pub normal: Vec3,
     /// How far the shapes overlap, always positive.
     pub depth: f32,
+    /// Where the shapes touch, in world space.
+    ///
+    /// Needed for angular response: an impulse applied away from a body's
+    /// centre produces a torque, and that offset is the whole difference
+    /// between a sphere that slides and one that rolls.
+    pub point: Vec3,
     /// Total tangential impulse applied to this contact so far.
     ///
     /// A vector in the contact plane rather than two scalars against a tangent
@@ -142,6 +148,7 @@ pub fn test(a_id: BodyId, a: &Body, b_id: BodyId, b: &Body) -> Option<Contact> {
                     b: b_id,
                     normal: -c.normal,
                     depth: c.depth,
+                    point: c.point,
                     accumulated_impulse: 0.0,
                     accumulated_friction: Vec3::ZERO,
                 }
@@ -164,11 +171,14 @@ fn sphere_sphere(a: BodyId, pa: Vec3, ra: f32, b: BodyId, pb: Vec3, rb: f32) -> 
     // Exactly coincident centres have no meaningful direction. Pick one rather
     // than returning NaN, which would propagate into every later frame.
     let normal = if dist < 1.0e-6 { Vec3::Y } else { delta / dist };
+    // Midway through the overlap, on the line between the centres.
+    let point = pa + normal * (ra - (radii - dist) * 0.5);
     Some(Contact {
         a,
         b,
         normal,
         depth: radii - dist,
+        point,
         accumulated_impulse: 0.0,
         accumulated_friction: Vec3::ZERO,
     })
@@ -198,6 +208,8 @@ fn sphere_box(
             b: boxy,
             normal: delta / dist,
             depth: radius - dist,
+            // The closest point on the box is where they touch.
+            point: closest,
             accumulated_impulse: 0.0,
             accumulated_friction: Vec3::ZERO,
         });
@@ -221,6 +233,8 @@ fn sphere_box(
         b: boxy,
         normal: -axis,
         depth: overlap + radius,
+        // Deep inside, the nearest face is the only sensible contact point.
+        point: sphere_pos + axis * overlap,
         accumulated_impulse: 0.0,
         accumulated_friction: Vec3::ZERO,
     })
@@ -250,6 +264,12 @@ fn box_box(a: BodyId, pa: Vec3, ha: Vec3, b: BodyId, pb: Vec3, hb: Vec3) -> Opti
         b,
         normal,
         depth,
+        // The centre of the overlapping region. A real box-box contact is a
+        // *manifold* of up to four points, and one point cannot resist a
+        // tipping moment — which is why a stack of crates here rocks where a
+        // stack of spheres does not. Recorded as a limitation rather than
+        // approximated further.
+        point: (pa + pb) * 0.5,
         accumulated_impulse: 0.0,
         accumulated_friction: Vec3::ZERO,
     })

@@ -5,7 +5,7 @@
 
 //! Bodies and shapes.
 
-use mua_math::Vec3;
+use mua_math::{Quat, Vec3};
 
 /// A handle to a body in a [`crate::World`].
 ///
@@ -136,6 +136,16 @@ pub struct Body {
     pub position: Vec3,
     /// Linear velocity in units per second.
     pub velocity: Vec3,
+    /// Orientation.
+    ///
+    /// **A box's collision shape stays axis-aligned however this is set** —
+    /// `Shape::Aabb` means what it says. Orientation drives the inertia tensor
+    /// and is what a renderer should draw, but contacts against a box are
+    /// generated from its unrotated extent. For a sphere there is no
+    /// difference, which is why rolling is exact and a tumbling crate is not.
+    pub orientation: Quat,
+    /// Angular velocity in radians per second, world space.
+    pub angular_velocity: Vec3,
     /// Collision shape.
     pub shape: Shape,
     /// How it participates in simulation.
@@ -148,8 +158,24 @@ pub struct Body {
     pub inverse_mass: f32,
     /// Fraction of approach speed retained through a bounce, in `[0, 1]`.
     pub restitution: f32,
-    /// Velocity retained per second, in `[0, 1]`.
+    /// Velocity retained **per step**, in `[0, 1]`.
+    ///
+    /// Per step, not per second — which this previously claimed. Making it per
+    /// second means a `powf` per body per step, and the simulation is stepped
+    /// at a fixed rate, so the distinction costs nothing in practice and
+    /// mislabelling it cost an afternoon: an angular default of 0.98 looked
+    /// gentle and was `0.98^60` a second, which braked a rolling ball to a stop
+    /// and made the rolling test look like a solver bug.
     pub damping: f32,
+    /// Angular velocity retained **per step**, in `[0, 1]`.
+    pub angular_damping: f32,
+    /// Resistance to rolling, as a fraction of the normal impulse.
+    ///
+    /// Zero is a ball bearing on glass — it rolls until something stops it,
+    /// which is very nearly true and looks wrong in a game. A small value is
+    /// the difference between a ball that settles and one that drifts across
+    /// the level for a minute.
+    pub rolling_friction: f32,
     /// `true` when this body has been put to sleep and is not being simulated.
     ///
     /// Owned by the [`crate::World`], which sleeps and wakes whole contact
@@ -187,12 +213,16 @@ impl Body {
         Self {
             position,
             velocity: Vec3::ZERO,
+            orientation: Quat::IDENTITY,
+            angular_velocity: Vec3::ZERO,
             shape,
             kind: BodyKind::Dynamic,
             inverse_mass: if mass > 0.0 { 1.0 / mass } else { 0.0 },
             restitution: 0.3,
             damping: 0.999,
+            angular_damping: 0.999,
             friction: 0.5,
+            rolling_friction: 0.02,
             sleeping: false,
             still_steps: 0,
         }
@@ -204,12 +234,16 @@ impl Body {
         Self {
             position,
             velocity: Vec3::ZERO,
+            orientation: Quat::IDENTITY,
+            angular_velocity: Vec3::ZERO,
             shape,
             kind: BodyKind::Fixed,
             inverse_mass: 0.0,
             restitution: 0.3,
             damping: 1.0,
+            angular_damping: 1.0,
             friction: 0.5,
+            rolling_friction: 0.02,
             sleeping: false,
             still_steps: 0,
         }
@@ -221,12 +255,16 @@ impl Body {
         Self {
             position,
             velocity: Vec3::ZERO,
+            orientation: Quat::IDENTITY,
+            angular_velocity: Vec3::ZERO,
             shape,
             kind: BodyKind::Kinematic,
             inverse_mass: 0.0,
             restitution: 0.3,
             damping: 1.0,
+            angular_damping: 1.0,
             friction: 0.5,
+            rolling_friction: 0.02,
             sleeping: false,
             still_steps: 0,
         }
@@ -239,7 +277,7 @@ impl Body {
         self
     }
 
-    /// Sets per-second damping, clamped to `[0, 1]`.
+    /// Sets per-step damping, clamped to `[0, 1]`.
     #[must_use]
     pub fn with_damping(mut self, damping: f32) -> Self {
         self.damping = damping.clamp(0.0, 1.0);
@@ -253,6 +291,34 @@ impl Body {
     #[must_use]
     pub fn with_friction(mut self, friction: f32) -> Self {
         self.friction = friction.clamp(0.0, 2.0);
+        self
+    }
+
+    /// Sets the orientation, normalized.
+    #[must_use]
+    pub fn with_orientation(mut self, orientation: Quat) -> Self {
+        self.orientation = orientation.normalize();
+        self
+    }
+
+    /// Sets the initial angular velocity, in radians per second.
+    #[must_use]
+    pub fn with_angular_velocity(mut self, angular_velocity: Vec3) -> Self {
+        self.angular_velocity = angular_velocity;
+        self
+    }
+
+    /// Sets rolling resistance, clamped to `[0, 1]`.
+    #[must_use]
+    pub fn with_rolling_friction(mut self, rolling_friction: f32) -> Self {
+        self.rolling_friction = rolling_friction.clamp(0.0, 1.0);
+        self
+    }
+
+    /// Sets angular damping per step, clamped to `[0, 1]`.
+    #[must_use]
+    pub fn with_angular_damping(mut self, angular_damping: f32) -> Self {
+        self.angular_damping = angular_damping.clamp(0.0, 1.0);
         self
     }
 
@@ -304,6 +370,65 @@ impl Body {
     #[must_use]
     pub fn bounds(&self) -> (Vec3, Vec3) {
         self.shape.bounds(self.position)
+    }
+
+    /// Inverse moment of inertia, in **body space**, per axis.
+    ///
+    /// Zero for anything that cannot rotate, which makes a fixed or sleeping
+    /// body fall out of the angular terms the same way infinite mass falls out
+    /// of the linear ones — no special case at each site.
+    #[must_use]
+    pub fn inverse_inertia_local(&self) -> Vec3 {
+        if !self.is_simulated() || self.inverse_mass <= 0.0 {
+            return Vec3::ZERO;
+        }
+        let mass = 1.0 / self.inverse_mass;
+        match self.shape {
+            // A solid sphere: 2/5 m r^2 about every axis. Isotropic, which is
+            // why a sphere's rolling is exact here — its inertia does not
+            // depend on its orientation, and neither does its collision shape.
+            Shape::Sphere { radius } => {
+                let i = 0.4 * mass * radius * radius;
+                if i > 0.0 {
+                    Vec3::new(1.0 / i, 1.0 / i, 1.0 / i)
+                } else {
+                    Vec3::ZERO
+                }
+            }
+            // A solid box: m/12 * (h^2 + d^2) about x, and so on.
+            Shape::Aabb { half_extents } => {
+                let (w, h, d) = (half_extents.x * 2.0, half_extents.y * 2.0, half_extents.z * 2.0);
+                let factor = mass / 12.0;
+                let ix = factor * (h * h + d * d);
+                let iy = factor * (w * w + d * d);
+                let iz = factor * (w * w + h * h);
+                Vec3::new(
+                    if ix > 0.0 { 1.0 / ix } else { 0.0 },
+                    if iy > 0.0 { 1.0 / iy } else { 0.0 },
+                    if iz > 0.0 { 1.0 / iz } else { 0.0 },
+                )
+            }
+        }
+    }
+
+    /// Applies the world-space inverse inertia tensor to a vector.
+    ///
+    /// `R * I⁻¹ * Rᵀ * v`, without ever forming the matrix: rotate the vector
+    /// into body space, scale by the diagonal, rotate back. For a sphere the
+    /// rotations cancel, and the compiler does not need to know that for the
+    /// result to be right.
+    #[must_use]
+    pub fn apply_inverse_inertia(&self, v: Vec3) -> Vec3 {
+        let local = self.orientation.conjugate().mul_vec3(v);
+        let inverse = self.inverse_inertia_local();
+        let scaled = Vec3::new(local.x * inverse.x, local.y * inverse.y, local.z * inverse.z);
+        self.orientation.mul_vec3(scaled)
+    }
+
+    /// Velocity of the point `offset` from the centre, including spin.
+    #[must_use]
+    pub fn velocity_at(&self, offset: Vec3) -> Vec3 {
+        self.velocity + self.angular_velocity.cross(offset)
     }
 }
 

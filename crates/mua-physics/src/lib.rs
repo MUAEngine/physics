@@ -49,8 +49,8 @@
 //! | Continuous collision | A fast object tunnels through a thin wall |
 //! | Constraints and joints | No hinges, no ragdolls, no motors |
 //! | Broad phase beyond a uniform grid | Fine to a few thousand bodies, not more |
-//! | Angular dynamics | Nothing rotates; a sphere slides rather than rolls |
-//! | Rolling and spinning friction | Sliding friction only, since nothing rotates |
+//! | Oriented box collision | A rotating box still *collides* as its axis-aligned extent |
+//! | Box-box contact manifolds | One contact point per pair, so a stack of crates rocks |
 //!
 //! The dense-pile instability that was listed here is **not a solver bug**, and
 //! was never one. The failing body had slid off the *edge* of the floor and was
@@ -64,6 +64,14 @@
 //! **sleeping** then freezes it: islands of touching bodies that have been
 //! still for a second stop being simulated at all, and a world where nothing
 //! can move is not stepped — 0.1 microseconds against 57.
+//!
+//! **Spheres roll.** Contacts carry a point, impulses produce torque, and the
+//! inertia tensor rotates with the body, so friction at the contact spins a
+//! sliding ball up until `v = omega x r` and the spin carries it on. A sphere's
+//! inertia and collision shape are both unchanged by rotation, which is why
+//! rolling here is exact — and why a tumbling crate is not: `Shape::Aabb` means
+//! what it says, so a rotating box's contacts still come from its unrotated
+//! extent.
 //!
 //! Each of those is a real project. Listing them is cheaper than discovering
 //! them.
