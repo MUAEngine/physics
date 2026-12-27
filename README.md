@@ -123,6 +123,23 @@ It is **sliding friction only.** Nothing in this solver rotates, so a sphere on
 a slope slides to a stop rather than rolling. That is the missing angular
 dynamics, not a friction bug.
 
+## The broad phase was not culling at all
+
+Sizing grid cells from the *largest* body is the obvious way to keep a big body
+from spanning many cells. It is also how a 200-unit floor produced **283-unit
+cells**, which put an entire scene in one cell and turned the grid into a
+brute-force loop wearing a hash map. The sixty-sphere pile was testing all
+**1,830** pairs, silently, for as long as the grid has existed.
+
+Cells are now sized from the **median** body, and a body spanning more than 64
+cells at that size is kept out of the grid entirely, in a list that pairs
+against everything. For a floor that is not a concession: everything in the
+scene really is a candidate against the floor, and the grid should spend its
+effort on the bodies that are genuinely spread out.
+
+The same pile now produces **fewer than 400** candidate pairs, 60 of which are
+the unavoidable floor pairs.
+
 ## Sleeping, by contact island
 
 A body is never put to sleep on its own. Bodies that are touching form an
@@ -143,9 +160,24 @@ half of it would leave the other half resting on a lie.
 | `body_mut` wakes the body it hands out | Anyone reaching for a mutable body is about to move it. The solver uses a private path that does not wake |
 | Waking zeroes nothing, sleeping zeroes velocity | So a body woken after a thousand steps does not resume a drift from before it slept |
 
-Measured on the sixty-sphere pile: the whole pile is asleep by **step 400**,
-and a settled step costs **58 µs against 75 µs** awake — about a quarter, with
-the rest going to broad and narrow phase, which still run.
+A world where nothing can move does not get stepped at all: a settled scene
+skips the broad phase, the narrow phase and the island build as well, so the
+saving is the whole step rather than the solver's share of it. "Nothing can
+move" means every dynamic body is asleep and no kinematic body is being driven,
+since a kinematic body is the one thing that can disturb a sleeping world from
+outside the solver.
+
+Measured on the sixty-sphere pile: asleep by **step 400**, and a settled step
+costs **0.1 µs against 57 µs** awake.
+
+Three things wake a sleeping body that no contact touches, and each one is a
+bug if it is missed:
+
+| Event | Why it must wake |
+|-------|------------------|
+| `set_gravity` with a different value | A sleeping body is not integrated, so it would keep resting against a floor the new gravity no longer presses it into. Setting the *same* gravity wakes nothing, or a per-frame `set_gravity(world.gravity())` would keep a scene awake forever |
+| `remove` | Whatever was resting on the removed body has lost its support and would hang in the air. Only its contact neighbours wake, so a despawning projectile does not cost a scene-wide wake |
+| `body_mut` | The caller is about to change something |
 
 ### Sleeping is not only an optimization here
 

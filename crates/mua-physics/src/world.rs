@@ -150,7 +150,25 @@ impl World {
 
     /// Sets gravity.
     pub fn set_gravity(&mut self, gravity: Vec3) {
+        if gravity == self.gravity {
+            return;
+        }
         self.gravity = gravity;
+        // Everything wakes. A sleeping body is not being integrated, so it
+        // would otherwise keep resting against a floor that the new gravity no
+        // longer presses it into — ignoring the change until something happened
+        // to touch it.
+        self.wake_all();
+    }
+
+    /// Wakes every body in the world.
+    pub fn wake_all(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(body) = slot.body.as_mut() {
+                body.sleeping = false;
+                body.still_steps = 0;
+            }
+        }
     }
 
     /// Current gravity.
@@ -246,6 +264,15 @@ impl World {
             self.free.push(id.index);
         }
         self.len -= 1;
+
+        // Anything that was resting against it has just lost what it was
+        // resting on. Waking only its contact neighbours rather than the whole
+        // world keeps a despawning projectile from costing a scene-wide wake.
+        let neighbours: Vec<BodyId> = self.cache.keys().filter_map(|k| k.other(id)).collect();
+        for n in neighbours {
+            self.wake(n);
+        }
+
         Some(body)
     }
 
@@ -350,6 +377,19 @@ impl World {
 
         self.integrate(dt);
 
+        // A world where nothing can move does not need a step. Not an
+        // optimization of the solver — a settled scene skips the broad phase,
+        // the narrow phase and the island build as well, which is what makes a
+        // sleeping pile nearly free rather than merely cheaper.
+        //
+        // "Nothing can move" means every dynamic body is asleep and no
+        // kinematic body is being driven. A kinematic body is the one thing
+        // that can disturb a sleeping world from outside the solver, since the
+        // application moves it directly.
+        if !self.anything_can_move() {
+            return;
+        }
+
         // The broad phase is rebuilt once per step: which bodies are near each
         // other barely changes within a single step, and rebuilding it per
         // solver iteration would dominate the cost.
@@ -422,6 +462,15 @@ impl World {
         self.store_impulses();
         self.update_sleep(&islands);
         self.evict_stale_contacts();
+    }
+
+    /// `true` when at least one body could move this step.
+    fn anything_can_move(&self) -> bool {
+        self.slots.iter().filter_map(|s| s.body.as_ref()).any(|b| {
+            b.is_simulated()
+                || (b.kind == BodyKind::Kinematic
+                    && b.velocity.length_squared() > SLEEP_VELOCITY * SLEEP_VELOCITY)
+        })
     }
 
     /// Groups bodies that are touching into islands.
@@ -1618,6 +1667,99 @@ mod tests {
         assert!(
             top_awake < top_asleep,
             "the awake pile should be the flatter one: {top_awake:.3} against {top_asleep:.3}"
+        );
+    }
+    #[test]
+    fn a_settled_world_costs_almost_nothing_to_step() {
+        // The whole point of sleeping. A settled scene skips the broad phase,
+        // the narrow phase and the island build, not merely the solver — so
+        // the saving is not 20%, it is the whole step.
+        let cost = |sleep: bool| -> f64 {
+            let mut w = World::new();
+            w.set_sleep_enabled(sleep);
+            dense_pile(&mut w);
+            for _ in 0..600 {
+                w.step(1.0 / 60.0);
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..600 {
+                w.step(1.0 / 60.0);
+            }
+            t.elapsed().as_secs_f64() / 600.0
+        };
+        let asleep = cost(true);
+        let awake = cost(false);
+        // Measured at roughly 0.1 us against 57 us. A factor of ten is asserted
+        // rather than the measured 500, because a test that fails on a loaded
+        // machine is worse than a loose bound.
+        assert!(
+            asleep * 10.0 < awake,
+            "a settled scene should be nearly free: {:.3} us against {:.3} us",
+            asleep * 1.0e6,
+            awake * 1.0e6
+        );
+    }
+
+    #[test]
+    fn changing_gravity_wakes_everything() {
+        // A sleeping body is not integrated, so it would otherwise keep resting
+        // against a floor the new gravity no longer presses it into.
+        let mut w = World::new();
+        dense_pile(&mut w);
+        for _ in 0..600 {
+            w.step(1.0 / 60.0);
+        }
+        assert_eq!(w.sleeping_count(), 60);
+
+        w.set_gravity(Vec3::new(0.0, 9.81, 0.0));
+        assert_eq!(w.sleeping_count(), 0, "reversing gravity must wake the world");
+        for _ in 0..60 {
+            w.step(1.0 / 60.0);
+        }
+        let highest = w
+            .iter()
+            .filter(|(_, b)| b.kind.is_movable())
+            .fold(0.0_f32, |h, (_, b)| h.max(b.position.y));
+        assert!(highest > 2.0, "they should be rising: {highest}");
+    }
+
+    #[test]
+    fn setting_the_same_gravity_does_not_wake_anything() {
+        // Otherwise a per-frame `set_gravity(world.gravity())` — which is a
+        // perfectly reasonable thing for an application to do — would keep the
+        // entire scene awake forever.
+        let mut w = World::new();
+        dense_pile(&mut w);
+        for _ in 0..600 {
+            w.step(1.0 / 60.0);
+        }
+        w.set_gravity(w.gravity());
+        assert_eq!(w.sleeping_count(), 60);
+    }
+
+    #[test]
+    fn removing_a_body_wakes_what_was_resting_on_it() {
+        // Pull the bottom body out of a stack and the one above has nothing
+        // underneath. Asleep, it would hang in the air.
+        let mut w = World::new();
+        floor(&mut w);
+        let lower = w.add(Body::dynamic(Vec3::new(0.0, 0.45, 0.0), Shape::sphere(0.45), 1.0));
+        let upper = w.add(Body::dynamic(Vec3::new(0.0, 1.35, 0.0), Shape::sphere(0.45), 1.0));
+        for _ in 0..400 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(w.body(upper).unwrap().sleeping, "the stack should be asleep");
+        let resting_height = w.body(upper).unwrap().position.y;
+
+        w.remove(lower);
+        assert!(!w.body(upper).unwrap().sleeping, "removing its support must wake it");
+        for _ in 0..120 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(
+            w.body(upper).unwrap().position.y < resting_height - 0.3,
+            "it should have fallen: {:?}",
+            w.body(upper).unwrap().position
         );
     }
 }

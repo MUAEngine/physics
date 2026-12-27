@@ -21,23 +21,59 @@ use crate::body::{Body, BodyId};
 ///
 /// A uniform grid rather than a BVH or sweep-and-prune because it is rebuilt
 /// from scratch each frame in linear time, has no incremental state to get
-/// wrong, and is cache-friendly. Its weakness is well known and worth stating:
-/// **bodies much larger than the cell size occupy many cells**, so a grid sized
-/// for debris behaves badly with a terrain-sized collider in it. Sizing the
-/// cell from the largest body's radius, as [`BroadPhase::rebuild`] does, keeps
-/// that from being pathological at the cost of coarser culling.
+/// wrong, and is cache-friendly.
+///
+/// # The floor problem
+///
+/// A uniform grid's known weakness is bodies much larger than the cell size,
+/// which occupy many cells. The first version avoided that by sizing cells
+/// from the *largest* body — and a 200-unit floor then produced 283-unit
+/// cells, which put an entire scene in one cell and turned the grid into a
+/// brute-force loop wearing a hash map. The culling it existed to do silently
+/// stopped happening; the sixty-sphere pile was testing all 1,830 pairs.
+///
+/// So cells are sized from the **median** body instead, and a body whose bounds
+/// span more than [`MAX_CELLS_PER_BODY`] cells is not inserted into the grid at
+/// all. It goes in a separate list and is paired with everything, which is
+/// exactly right for a floor: everything is a candidate against the floor
+/// anyway, and the grid should be spending its effort on the bodies that are
+/// genuinely spread out.
 #[derive(Debug, Default)]
 pub struct BroadPhase {
     cells: HashMap<(i32, i32, i32), Vec<BodyId>>,
+    /// Bodies too large to put in the grid. Paired against everything.
+    oversized: Vec<BodyId>,
+    /// Bodies that did go in the grid, so the oversized ones have something to
+    /// be paired against.
+    indexed: Vec<BodyId>,
     cell_size: f32,
     pairs_tested: usize,
 }
+
+/// How many cells a body may span before it is treated as oversized.
+///
+/// Low enough that a floor or a terrain chunk is caught, high enough that an
+/// ordinary large prop — a crate a few times the size of the debris around it —
+/// still gets the grid's culling.
+const MAX_CELLS_PER_BODY: i64 = 64;
 
 impl BroadPhase {
     /// An empty broad phase.
     #[must_use]
     pub fn new() -> Self {
-        Self { cells: HashMap::new(), cell_size: 1.0, pairs_tested: 0 }
+        Self {
+            cells: HashMap::new(),
+            oversized: Vec::new(),
+            indexed: Vec::new(),
+            cell_size: 1.0,
+            pairs_tested: 0,
+        }
+    }
+
+    /// Bodies currently too large for the grid. Diagnostic.
+    #[must_use]
+    pub fn oversized_count(&self) -> usize {
+        self.oversized.len()
     }
 
     /// Cell edge length currently in use.
@@ -70,20 +106,37 @@ impl BroadPhase {
 
     /// Rebuilds the grid from the current body positions.
     ///
-    /// Cell size is twice the largest bounding radius, so no body spans more
-    /// than a handful of cells.
+    /// Cell size is twice the **median** bounding radius, so the cells fit the
+    /// bodies there are most of. A body that would span more than
+    /// [`MAX_CELLS_PER_BODY`] cells at that size is set aside instead — see
+    /// the type's documentation for why that is the floor's case.
     pub fn rebuild(&mut self, bodies: &[(BodyId, Body)]) {
         self.cells.clear();
+        self.oversized.clear();
+        self.indexed.clear();
         if bodies.is_empty() {
             return;
         }
 
-        let largest = bodies.iter().map(|(_, b)| b.shape.bounding_radius()).fold(0.0_f32, f32::max);
-        self.cell_size = (largest * 2.0).max(0.1);
+        let mut radii: Vec<f32> = bodies.iter().map(|(_, b)| b.shape.bounding_radius()).collect();
+        radii.sort_by(f32::total_cmp);
+        let median = radii[radii.len() / 2];
+        self.cell_size = (median * 2.0).max(0.1);
 
         for (id, body) in bodies {
             let (lo, hi) = body.bounds();
             let (lo_c, hi_c) = (self.cell_of(lo), self.cell_of(hi));
+            // In i64: a body at an extreme coordinate can span more cells than
+            // an i32 can count, and the multiplication below overflows long
+            // before the span itself does.
+            let span = (i64::from(hi_c.0) - i64::from(lo_c.0) + 1)
+                .saturating_mul(i64::from(hi_c.1) - i64::from(lo_c.1) + 1)
+                .saturating_mul(i64::from(hi_c.2) - i64::from(lo_c.2) + 1);
+            if span > MAX_CELLS_PER_BODY {
+                self.oversized.push(*id);
+                continue;
+            }
+            self.indexed.push(*id);
             for x in lo_c.0..=hi_c.0 {
                 for y in lo_c.1..=hi_c.1 {
                     for z in lo_c.2..=hi_c.2 {
@@ -111,6 +164,20 @@ impl BroadPhase {
                     if seen.insert(key) {
                         out.push(key);
                     }
+                }
+            }
+        }
+        // An oversized body is a candidate against everything. For a floor
+        // that is not a concession — everything in the scene really is a
+        // candidate against the floor.
+        for big in &self.oversized {
+            for other in self.indexed.iter().chain(self.oversized.iter()) {
+                if big == other {
+                    continue;
+                }
+                let key = if big <= other { (*big, *other) } else { (*other, *big) };
+                if seen.insert(key) {
+                    out.push(key);
                 }
             }
         }
@@ -191,14 +258,68 @@ mod tests {
     }
 
     #[test]
-    fn cell_size_follows_the_largest_body() {
+    fn cell_size_follows_the_typical_body_not_the_largest() {
+        // Sizing from the largest is what put a whole scene in one cell: a
+        // 200-unit floor gave 283-unit cells and the grid stopped culling.
+        let mut bodies: Vec<(BodyId, Body)> =
+            (0..20).map(|i| (id(i), body(i as f32, 0.45))).collect();
+        bodies.push((
+            id(99),
+            Body::fixed(Vec3::new(0.0, -1.0, 0.0), Shape::aabb(Vec3::new(100.0, 1.0, 100.0))),
+        ));
         let mut bp = BroadPhase::new();
-        bp.rebuild(&[(id(0), body(0.0, 0.5)), (id(1), body(100.0, 20.0))]);
-        assert!(
-            bp.cell_size() >= 40.0,
-            "cell size {} is too small for a radius-20 body",
-            bp.cell_size()
-        );
+        bp.rebuild(&bodies);
+        assert!(bp.cell_size() < 2.0, "the floor dragged the cell size up: {}", bp.cell_size());
+        assert_eq!(bp.oversized_count(), 1, "the floor should be set aside");
+    }
+
+    #[test]
+    fn an_oversized_body_is_still_a_candidate_against_everything() {
+        // Setting it aside must not lose the pairs. Nothing resting on a floor
+        // would collide with it otherwise, which is the worst possible bug to
+        // introduce while optimizing a broad phase.
+        let mut bodies: Vec<(BodyId, Body)> =
+            (0..20).map(|i| (id(i), body(i as f32 * 10.0, 0.45))).collect();
+        bodies.push((
+            id(99),
+            Body::fixed(Vec3::new(0.0, -1.0, 0.0), Shape::aabb(Vec3::new(100.0, 1.0, 100.0))),
+        ));
+        let mut bp = BroadPhase::new();
+        bp.rebuild(&bodies);
+        let pairs = bp.pairs();
+        for i in 0..20 {
+            let key = if id(i) <= id(99) { (id(i), id(99)) } else { (id(99), id(i)) };
+            assert!(pairs.contains(&key), "body {i} lost its pair with the floor");
+        }
+    }
+
+    #[test]
+    fn a_floor_does_not_stop_the_grid_from_culling() {
+        // The sixty-sphere pile: 61 bodies, 1,830 brute-force pairs, and with
+        // the old cell sizing every one of them was tested.
+        let mut bodies: Vec<(BodyId, Body)> = (0..60)
+            .map(|i| {
+                let f = i as f32;
+                (
+                    id(i),
+                    Body::dynamic(
+                        Vec3::new((f * 0.9).sin() * 4.0, 0.45 + f * 0.1, (f * 0.7).cos() * 4.0),
+                        Shape::sphere(0.45),
+                        1.0,
+                    ),
+                )
+            })
+            .collect();
+        bodies.push((
+            id(99),
+            Body::fixed(Vec3::new(0.0, -1.0, 0.0), Shape::aabb(Vec3::new(100.0, 1.0, 100.0))),
+        ));
+        let mut bp = BroadPhase::new();
+        bp.rebuild(&bodies);
+        let pairs = bp.pairs();
+        // 60 floor pairs are unavoidable and correct; the rest must be culled.
+        assert!(pairs.len() < 400, "{} pairs of 1830 — still not culling", pairs.len());
+        assert!(pairs.len() >= 60, "the floor pairs must all be there: {}", pairs.len());
     }
 
     #[test]

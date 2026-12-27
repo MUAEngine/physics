@@ -62,7 +62,8 @@
 //! pile pancakes and spreads indefinitely. **Friction now exists**, and with it
 //! the same pile settles by about step 500 and does not move again, and
 //! **sleeping** then freezes it: islands of touching bodies that have been
-//! still for a second stop being simulated at all.
+//! still for a second stop being simulated at all, and a world where nothing
+//! can move is not stepped — 0.1 microseconds against 57.
 //!
 //! Each of those is a real project. Listing them is cheaper than discovering
 //! them.

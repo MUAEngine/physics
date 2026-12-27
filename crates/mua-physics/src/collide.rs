@@ -43,6 +43,20 @@ pub struct Contact {
 pub struct ContactKey(BodyId, BodyId);
 
 impl ContactKey {
+    /// The other body in this pair, if `id` is one of them.
+    ///
+    /// For finding what was touching a body that is about to be removed.
+    #[must_use]
+    pub fn other(&self, id: BodyId) -> Option<BodyId> {
+        if self.0 == id {
+            Some(self.1)
+        } else if self.1 == id {
+            Some(self.0)
+        } else {
+            None
+        }
+    }
+
     /// The key for a pair, in canonical order.
     #[must_use]
     pub fn new(a: BodyId, b: BodyId) -> Self {
