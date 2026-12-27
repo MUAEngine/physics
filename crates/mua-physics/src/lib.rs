@@ -51,7 +51,16 @@
 //! | Friction | Contacts are frictionless; stacks slide apart |
 //! | Sleeping | Resting bodies keep costing time |
 //! | Broad phase beyond a uniform grid | Fine to a few thousand bodies, not more |
-//! | System-wide contact solving | **Dense piles still fail eventually.** Warm starting roughly tripled how long a deep pile holds (about 1,000 steps to 2,786), but one body still ends up inside the floor. Measurements in the `#[ignore]`d test rule out convergence: 8, 16, 32 and 64 velocity iterations all fail at *exactly* the same step. |
+//! | Angular dynamics | Nothing rotates; a sphere slides rather than rolls |
+//!
+//! The dense-pile instability that was listed here is **not a solver bug**, and
+//! was never one. The failing body had slid off the *edge* of the floor and was
+//! falling through empty space; three rounds of solver work had been aimed at a
+//! mechanism that was not happening. The history is kept in
+//! `a_dense_pile_holds_and_loses_energy`, because a wrong diagnosis that
+//! survived three rounds of measurement is worth more written down than
+//! deleted. The underlying cause is the missing friction above: a frictionless
+//! pile pancakes and spreads indefinitely.
 //!
 //! Each of those is a real project. Listing them is cheaper than discovering
 //! them.

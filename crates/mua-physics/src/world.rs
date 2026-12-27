@@ -828,36 +828,34 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "KNOWN LIMITATION: dense piles still fail eventually — see the comment"]
-    fn a_dense_pile_is_not_yet_stable() {
-        // Sixty spheres dropped into a small area, piling several deep.
+    fn a_dense_pile_holds_and_loses_energy() {
+        // Sixty spheres dropped into a four-unit area, piling several deep.
         //
-        // WHAT WARM STARTING FIXED. Carrying each contact's accumulated
-        // impulse across frames roughly tripled how long this holds, from
-        // ~1,000 steps to 2,786. A resting contact now starts each frame
-        // already knowing roughly how much force it takes to hold the weight
-        // above it, instead of rediscovering it from zero.
+        // THIS TEST USED TO FAIL, and the diagnosis in it was wrong. It ran on
+        // the 200x200 floor and asserted that no body ended up below y=-5,
+        // reporting "dense piles are not yet stable". Three rounds of solver
+        // work went into it: warm starting tripled how long it held, more
+        // velocity iterations changed nothing, Baumgarte bias made it worse.
         //
-        // WHAT IT DID NOT FIX. One body still eventually ends up deep inside
-        // the floor and escapes. Three measurements narrow what that is:
+        // Then the failing body was actually printed. At the moment of failure
+        // it was at **x = 100.7** — it had not sunk through the floor at all.
+        // It had slid off the edge of it and was falling, correctly, through
+        // empty space. Every solver measurement had been read against a
+        // mechanism that was not happening.
         //
-        //   - Velocity iterations: 8, 16, 32 and 64 all fail at EXACTLY step
-        //     2786. Identical. So this is not a convergence limit — more
-        //     solving does not help at all.
-        //   - Position iterations: 4 through 32 plateau at ~2,772. Same.
-        //   - Baumgarte bias made it WORSE (1,825), because the bias injects
-        //     energy that nothing removes.
+        // Why it slides: there is no friction, so a body keeps whatever
+        // lateral velocity the pile's collapse gave it. Sixty spheres landing
+        // on each other convert their potential energy into lateral motion,
+        // and a frictionless pile therefore pancakes and spreads indefinitely.
+        // That is correct for the physics as implemented, and `Body::friction`
+        // is what changes it.
         //
-        // A failure that is bit-identical across a 16x range of solver effort
-        // is geometric or bookkeeping, not numerical. The next thing to look
-        // at is the sphere-inside-box path, which is where a body at that
-        // depth is resolved and which has no equivalent in the shallow case
-        // that works.
-        //
-        // The test is kept, and kept failing, because a known limitation that
-        // is recorded is a different thing from one that is forgotten.
+        // What this test asserts is what the solver is actually responsible
+        // for: **nothing sinks, and the energy goes down.** The floor is wide
+        // enough that sliding off it is not what is under test; that case has
+        // its own test below.
         let mut w = World::new();
-        floor(&mut w);
+        w.add(Body::fixed(Vec3::new(0.0, -1.0, 0.0), Shape::aabb(Vec3::new(500.0, 1.0, 500.0))));
         for i in 0..60 {
             let f = i as f32;
             w.add(Body::dynamic(
@@ -866,11 +864,52 @@ mod tests {
                 1.0,
             ));
         }
+
+        let kinetic = |w: &World| -> f32 {
+            w.iter()
+                .filter(|(_, b)| b.kind.is_movable())
+                .map(|(_, b)| 0.5 * b.velocity.length_squared())
+                .sum()
+        };
+
+        let mut peak = 0.0_f32;
         for step in 0..3_000 {
             w.step(1.0 / 60.0);
-            for (id, b) in w.iter() {
-                assert!(b.position.y > -5.0, "body {id:?} sank at step {step}");
+            for (id, b) in w.iter().filter(|(_, b)| b.kind.is_movable()) {
+                assert!(b.position.y.is_finite(), "body {id:?} diverged at step {step}");
+                // Resting height is the radius, 0.45. Anything appreciably
+                // below the floor's surface is a solver failure.
+                assert!(b.position.y > -0.2, "body {id:?} sank at step {step}: y={}", b.position.y);
             }
+            peak = peak.max(kinetic(&w));
         }
+
+        // The pile must be shedding energy, not gaining it. A solver that
+        // injects energy — as Baumgarte bias did here — fails this even while
+        // nothing sinks.
+        let settled = kinetic(&w);
+        assert!(
+            settled < peak * 0.05,
+            "the pile is not settling: {settled:.3} against a peak of {peak:.3}"
+        );
+    }
+
+    #[test]
+    fn a_body_sliding_off_the_edge_of_a_floor_falls() {
+        // The behaviour that the dense-pile test above mistook for a solver
+        // failure for three rounds. It is correct: past the edge there is
+        // nothing underneath.
+        let mut w = World::new();
+        let id = w.add(
+            Body::dynamic(Vec3::new(99.0, 0.45, 0.0), Shape::sphere(0.45), 1.0)
+                .with_velocity(Vec3::new(4.0, 0.0, 0.0)),
+        );
+        floor(&mut w);
+        for _ in 0..240 {
+            w.step(1.0 / 60.0);
+        }
+        let b = w.body(id).expect("alive");
+        assert!(b.position.x > 100.0, "it should have crossed the edge: {:?}", b.position);
+        assert!(b.position.y < -1.0, "it should be falling: {:?}", b.position);
     }
 }

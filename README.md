@@ -48,7 +48,7 @@ Listed because discovering these later is more expensive than reading them now.
 | Constraints and joints | No hinges, ragdolls or motors |
 | Friction | Contacts are frictionless; stacks slide |
 | Sleeping | Resting bodies keep costing time |
-| **Warm-started, system-wide contact solving** | **Dense piles are not stable** — see below |
+| Angular dynamics | Nothing rotates; a sphere slides rather than rolls |
 
 ## Contacts are warm-started
 
@@ -62,38 +62,48 @@ rejected — a persistent contact does not reverse direction in one frame, so a
 reversal is the geometry being read wrong rather than the body having come
 from the other side.
 
-## The remaining instability, and what the measurements say
+## The dense-pile "instability" was a wrong diagnosis
 
-A deep pile still eventually puts one body inside the floor. Warm starting
-roughly **tripled** how long it holds — about 1,000 steps to 2,786 — but did
-not eliminate it.
-
-Three measurements narrow what is left, and they are more useful than the
-failure itself:
+For three rounds of work this repository carried a failing test called
+`a_dense_pile_is_not_yet_stable`, and a table of measurements explaining it:
 
 | Change | Result |
 |--------|--------|
-| Velocity iterations 8 → 16 → 32 → 64 | Fails at **exactly** step 2786, every time |
-| Position iterations 4 → 8 → 16 → 32 | Plateaus at ~2,772 |
+| Velocity iterations 8 → 16 → 32 → 64 | Failed at **exactly** step 2786, every time |
+| Position iterations 4 → 8 → 16 → 32 | Plateaued at ~2,772 |
 | Baumgarte bias added | **Worse** — 1,825, because the bias injects energy nothing removes |
 
-A failure that is bit-identical across a 16× range of solver effort is
-**not a convergence limit**. It is geometric or bookkeeping. The next place to
-look is the sphere-inside-box path, which is where a body at that depth is
-resolved and which has no equivalent in the shallow case that works correctly.
+The reasoning drawn from that was sound as far as it went: a failure
+bit-identical across a 16× range of solver effort is not a convergence limit.
+The conclusion — that it was geometric, in the sphere-inside-box path — was
+wrong, and the measurements could not have revealed it, because **the failing
+body was never inside the floor.**
 
-There is a **failing `#[ignore]`d test** carrying all of this
-(`a_dense_pile_is_not_yet_stable`). A known limitation that is recorded — with
-the measurements that bound it — is a different thing from one that is
-forgotten.
+Printing its position took one minute and ended the question. At the moment of
+failure it was at **x = 100.7**, on a floor that ends at x = 100. It had slid
+off the edge and was falling, correctly, through empty space. The test asserted
+`y > -5.0` and read "fell off the world" as "sank through the floor".
 
-```bash
-cargo test -- --ignored    # watch it fail, on purpose
-```
+On a floor wide enough that nothing can leave it, the same sixty spheres hold
+for 3,000 steps while their kinetic energy decays monotonically to near zero.
+The solver was never the problem.
 
-```bash
-cargo test -- --ignored    # watch it fail, on purpose
-```
+**Why they slide:** there is no friction, so a body keeps whatever lateral
+velocity the pile's collapse gave it. Sixty spheres landing on each other turn
+potential energy into lateral motion, and a frictionless pile pancakes and
+spreads — in this scene, to a radius of 121 units before damping alone stops
+it. That is correct for the physics as implemented, and it is `Body::friction`
+that changes it, not the solver.
+
+The test now asserts what the solver is actually responsible for — nothing
+sinks, and the energy goes down — and it **passes**. The whole history above is
+kept in a comment on it. A wrong diagnosis that survived three rounds of
+measurement is worth more written down than deleted.
+
+**The lesson, stated plainly:** three rounds of solver work were spent on a
+mechanism that was not happening, because the failure was interpreted instead
+of observed. One `println!` of the failing body's position would have ended it
+at the start.
 
 ## Three real bugs the tests caught
 
